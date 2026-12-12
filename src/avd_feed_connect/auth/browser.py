@@ -24,6 +24,7 @@ class EdgeVariant:
 
 EDGE_VARIANTS = (
     EdgeVariant("edge-stable", "Edge app window", "microsoft-edge-stable"),
+    EdgeVariant("edge-beta", "Edge (beta) app mode", "microsoft-edge-beta"),
     EdgeVariant("edge-canary", "Edge (canary) app mode", "microsoft-edge-canary"),
     EdgeVariant("edge-dev", "Edge (dev) app mode", "microsoft-edge-dev"),
 )
@@ -41,27 +42,59 @@ def _flatpak_host_prefix():
     return []
 
 
-def discover_edge_variants(run=subprocess.run, which=shutil.which):
+def discover_edge_variants(run=subprocess.run, which=shutil.which,
+                           realpath=os.path.realpath):
     """Return installed Edge variants in the product-requested display order."""
     found = {}
     host = _flatpak_host_prefix()
-    for variant in EDGE_VARIANTS:
-        path = None
+
+    def find(executable):
         if host:
             try:
                 result = run(
-                    host + ["which", variant.executable],
+                    host + ["which", executable],
                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                     text=True, timeout=2, check=False)
                 if result.returncode == 0:
-                    path = result.stdout.strip().splitlines()[0]
+                    return result.stdout.strip().splitlines()[0]
             except (OSError, subprocess.SubprocessError, IndexError):
                 pass
-        else:
-            path = which(variant.executable)
+            return None
+        return which(executable)
+
+    def canonical(path):
+        if host:
+            try:
+                result = run(
+                    host + ["readlink", "-f", path],
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, timeout=2, check=False)
+                if result.returncode == 0:
+                    return result.stdout.strip().splitlines()[0]
+            except (OSError, subprocess.SubprocessError, IndexError):
+                pass
+        return realpath(path)
+
+    for variant in EDGE_VARIANTS:
+        path = find(variant.executable)
         if path:
             found[variant.key] = path
-    return found
+
+    # Some stable packages also install the generic ``microsoft-edge`` alias.
+    # Treat it as stable only when it is not an alias for an installed preview.
+    if "edge-stable" not in found:
+        generic = find("microsoft-edge")
+        previews = {
+            canonical(path) for key, path in found.items()
+            if key != "edge-stable"
+        }
+        if generic and canonical(generic) not in previews:
+            found["edge-stable"] = generic
+
+    return {
+        variant.key: found[variant.key]
+        for variant in EDGE_VARIANTS if variant.key in found
+    }
 
 
 def browser_choices(discovered):
