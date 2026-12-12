@@ -2317,6 +2317,13 @@ class AvdApp(Gtk.Application):
                 selected_sdl_monitors = [
                     monitor for monitor in selected_sdl_monitors
                     if monitor.id in selected_ids]
+                if (len(selected_sdl_monitors) > 1
+                        and not display.monitors_are_contiguous(selected_sdl_monitors)):
+                    fallback = next((
+                        monitor for monitor in selected_sdl_monitors
+                        if monitor.primary), selected_sdl_monitors[0])
+                    selected_sdl_monitors = [fallback]
+                    monitor_ids = [fallback.id]
                 want_multimon = len(monitor_ids) > 1
             else:
                 want_multimon = (setting == "on") if setting else (n_monitors > 1)
@@ -3198,8 +3205,10 @@ class AvdApp(Gtk.Application):
         validate_controls = [None]
 
         def monitor_selection_valid():
-            return bool(current_monitors) and any(
-                button.get_active() for button in monitor_buttons.values())
+            selected = [
+                monitor for monitor in current_monitors
+                if monitor_buttons[monitor.id].get_active()]
+            return bool(selected) and display.monitors_are_contiguous(selected)
 
         def update_monitor_box(*_):
             selected = mm_dd.get_selected() == selected_monitor_index
@@ -3207,6 +3216,9 @@ class AvdApp(Gtk.Application):
             if not current_monitors:
                 monitor_error.set_label(tr(
                     "No monitors were detected by FreeRDP. Choose another monitor mode."))
+            elif any(button.get_active() for button in monitor_buttons.values()):
+                monitor_error.set_label(tr(
+                    "Selected monitors must touch along an edge."))
             else:
                 monitor_error.set_label(tr("Select at least one monitor."))
             monitor_error.set_visible(selected and not monitor_selection_valid())

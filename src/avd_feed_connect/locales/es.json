@@ -101,6 +101,7 @@
   "Selected monitors": "Monitores seleccionados",
   "Monitor {number}: {name}, {width} by {height} at {x}, {y}": "Monitor {number}: {name}, {width} por {height} en {x}, {y}",
   "Select at least one monitor.": "Selecciona al menos un monitor.",
+  "Selected monitors must touch along an edge.": "Los monitores seleccionados deben tocarse por un borde.",
   "No monitors were detected by FreeRDP. Choose another monitor mode.": "FreeRDP no detectó ningún monitor. Elige otro modo de monitores.",
   "Automatic (verify)": "Automático (verificar)",
   "Verify": "Verificar",

@@ -190,8 +190,8 @@ def test_selected_monitors_diagram_persists_layouts_and_maps_reordered_ids(app, 
                and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
     assert len(buttons) == 3
     assert all(button.get_active() for button in buttons)
-    # Keep the two dock displays, not the laptop.
-    buttons[0].set_active(False)
+    # Keep an edge-connected pair: laptop plus its right-hand dock display.
+    buttons[1].set_active(False)
     next(w for w in descendants(dialog)
          if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
 
@@ -212,7 +212,7 @@ def test_selected_monitors_diagram_persists_layouts_and_maps_reordered_ids(app, 
                and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
     active = {button.get_tooltip_text().split(': ', 1)[1].split(',', 1)[0]
               for button in buttons if button.get_active()}
-    assert active == {'DP-1', 'DP-2'}
+    assert active == {'eDP-1', 'DP-2'}
     dialog.destroy()
 
 
@@ -230,6 +230,33 @@ def test_selected_monitors_requires_detected_nonempty_selection(app, monkeypatch
     assert not save.get_sensitive()
     dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('off'))
     assert save.get_sensitive()
+    dialog.destroy()
+
+
+def test_selected_monitors_rejects_noncontiguous_subset(app, monkeypatch):
+    from avd_feed_connect.display import Monitor
+    monitors = [
+        Monitor(3, 'Left DP-1', False, 0, 0, 1920, 1080, connector='DP-1'),
+        Monitor(4, 'Middle DP-2', True, 1920, 0, 1920, 1080, connector='DP-2'),
+        Monitor(5, 'Right DP-3', False, 3840, 0, 1920, 1080, connector='DP-3'),
+    ]
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and any(w.get_model().get_string(i) == 'Selected monitors'
+                            for i in range(w.get_model().get_n_items())))
+    dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('selected'))
+    buttons = [w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+               and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
+    buttons[1].set_active(False)
+    save = next(w for w in descendants(dialog)
+                if isinstance(w, Gtk.Button) and w.get_label() == 'Save')
+    assert not save.get_sensitive()
+    assert any(isinstance(w, Gtk.Label)
+               and w.get_label() == 'Selected monitors must touch along an edge.'
+               and w.get_visible() for w in descendants(dialog))
     dialog.destroy()
 
 
@@ -257,7 +284,7 @@ def test_gui_launch_uses_selected_sdl_monitor_ids(app, tmp_path, monkeypatch):
         'multimon': 'selected',
         'monitor_layouts': {
             monitor_layout_key(monitors): [
-                monitor_key(monitors[1]), monitor_key(monitors[2])],
+                monitor_key(monitors[0]), monitor_key(monitors[2])],
         },
     }
     monkeypatch.setattr(gui.config, 'SDL', str(fake))
@@ -270,8 +297,8 @@ def test_gui_launch_uses_selected_sdl_monitor_ids(app, tmp_path, monkeypatch):
     app._launch(child, res, False, owner)
     log = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
     assert '/multimon' in log
-    assert '/monitors:77,44' in log
-    assert '/monitors:31' not in log
+    assert '/monitors:31,44' in log
+    assert '/monitors:77' not in log
 
 
 def test_account_popover_contains_only_accounts_and_auth_actions(app):

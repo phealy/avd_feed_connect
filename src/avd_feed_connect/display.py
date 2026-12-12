@@ -141,6 +141,39 @@ def selected_monitor_ids(monitors, saved_layouts):
     return [monitor.id for monitor in selected]
 
 
+def monitors_are_contiguous(monitors):
+    """Whether selected rectangles form FreeRDP's required edge-connected graph."""
+    monitors = list(monitors or ())
+    if len(monitors) < 2:
+        return bool(monitors)
+
+    def touches(first, second):
+        horizontal = (
+            first.x + first.width == second.x or
+            second.x + second.width == first.x)
+        vertical_overlap = (
+            max(first.y, second.y) < min(first.y + first.height,
+                                         second.y + second.height))
+        vertical = (
+            first.y + first.height == second.y or
+            second.y + second.height == first.y)
+        horizontal_overlap = (
+            max(first.x, second.x) < min(first.x + first.width,
+                                         second.x + second.width))
+        return ((horizontal and vertical_overlap) or
+                (vertical and horizontal_overlap))
+
+    visited = {0}
+    pending = [0]
+    while pending:
+        index = pending.pop()
+        for candidate in range(len(monitors)):
+            if candidate not in visited and touches(monitors[index], monitors[candidate]):
+                visited.add(candidate)
+                pending.append(candidate)
+    return len(visited) == len(monitors)
+
+
 def monitor_diagram_boxes(monitors, width=380, height=180, padding=8):
     """Scale a monitor arrangement into diagram coordinates, preserving offsets."""
     monitors = list(monitors or ())

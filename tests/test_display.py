@@ -136,3 +136,15 @@ def test_monitor_diagram_preserves_relative_geometry_and_scaled_dimensions():
         Monitor(1, "portrait", False, -1080, -400, 1080, 1920, scale=2.0),
         monitors[1],
     ])
+
+
+def test_selected_monitors_must_form_an_edge_connected_group():
+    left = Monitor(1, "left", False, 0, 0, 1920, 1080)
+    middle = Monitor(2, "middle", True, 1920, 0, 1920, 1080)
+    right = Monitor(3, "right", False, 3840, 0, 1920, 1080)
+    below = Monitor(4, "below", False, 1920, 1080, 1920, 1080)
+    assert display.monitors_are_contiguous([left])
+    assert display.monitors_are_contiguous([left, middle, right])
+    assert display.monitors_are_contiguous([left, middle, below])
+    assert not display.monitors_are_contiguous([left, right])
+    assert not display.monitors_are_contiguous([])
