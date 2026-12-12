@@ -385,6 +385,24 @@ def test_edge_auth_browser_is_closed_on_cancel_and_success(
     assert (app.current is owner) == (outcome != 'signout')
 
 
+def test_unowned_edge_profile_shows_close_or_choose_message(
+        app, monkeypatch):
+    owner = add_saved(app, 'edge-in-use', 'test@example.test')
+    app._select_account(owner.id)
+    monkeypatch.setattr(gui.config, 'CLOUD', 'usgov')
+    def profile_in_use(*_):
+        raise gui.BrowserProfileInUse('edge-stable')
+    monkeypatch.setattr(app, '_launch_auth_browser', profile_in_use)
+    app._browser_signin(owner, 'edge-stable')
+    assert any(
+        isinstance(widget, Gtk.Label)
+        and widget.get_text().startswith(
+            'That dedicated Edge sign-in profile is already open.')
+        for widget in descendants(app._signin_dlg))
+    app._signin_dlg.emit('close-request')
+    drain()
+
+
 def test_account_popover_contains_only_accounts_and_auth_actions(app):
     a = add_saved(app, 'a', 'a@example.com')
     app._select_account(a.id)

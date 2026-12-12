@@ -89,6 +89,7 @@
   "Edge app mode uses a dedicated persistent profile for passkeys and sign-in state. The system browser opens an external window.": "El modo de aplicación de Edge usa un perfil persistente exclusivo para las claves de acceso y el estado de inicio de sesión. El navegador del sistema abre una ventana externa.",
   "The saved sign-in browser is unavailable. Using {browser}; choose an available browser in Default settings.": "El navegador de inicio de sesión guardado no está disponible. Se usará {browser}; elija un navegador disponible en la configuración predeterminada.",
   "Could not open {browser}. Choose another sign-in browser in Default settings.": "No se pudo abrir {browser}. Elija otro navegador de inicio de sesión en la configuración predeterminada.",
+  "That dedicated Edge sign-in profile is already open. Close its app window and retry, or choose another sign-in browser.": "Ese perfil exclusivo de inicio de sesión de Edge ya está abierto. Cierre su ventana de aplicación y vuelva a intentarlo, o elija otro navegador de inicio de sesión.",
   "unknown browser": "navegador desconocido",
   "Custom identity": "Identidad personalizada",
   "advanced: e.g. /gfx /network:auto": "avanzado: p. ej., /gfx /network:auto",

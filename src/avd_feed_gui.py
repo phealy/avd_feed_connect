@@ -101,7 +101,8 @@ from avd_feed_connect.accounts import (  # noqa: E402
     ProfileRegistry, profile_dir, claims_from_token, LOCAL_PROFILE_ID)
 from avd_feed_connect.auth.browser import (  # noqa: E402
     EDGE_VARIANTS, SIGNIN_BROWSER_KEY, SYSTEM_BROWSER, WEBKIT_BROWSER,
-    BrowserUnavailable, EdgeBrowserManager, migrate_browser_preference)
+    BrowserProfileInUse, BrowserUnavailable, EdgeBrowserManager,
+    migrate_browser_preference)
 from avd_feed_connect.auth.tokens import TokenStore  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
@@ -1510,6 +1511,12 @@ class AvdApp(Gtk.Application):
             try:
                 self._launch_auth_browser(browser, url, browser_lease)
                 return True
+            except BrowserProfileInUse:
+                status.set_text(tr(
+                    "That dedicated Edge sign-in profile is already open. "
+                    "Close its app window and retry, or choose another "
+                    "sign-in browser."))
+                return False
             except Exception as error:
                 status.set_text(tr(
                     "Could not open {browser}. Choose another sign-in browser "
@@ -2881,6 +2888,12 @@ class AvdApp(Gtk.Application):
             try:
                 self._launch_auth_browser(browser, target, browser_lease)
                 return True
+            except BrowserProfileInUse:
+                self._error(tr(
+                    "That dedicated Edge sign-in profile is already open. "
+                    "Close its app window and retry, or choose another "
+                    "sign-in browser."))
+                return False
             except Exception as error:
                 self._error(tr(
                     "Could not open {browser}. Choose another sign-in browser "
