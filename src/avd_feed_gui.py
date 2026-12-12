@@ -2346,29 +2346,24 @@ class AvdApp(Gtk.Application):
                 want_multimon = len(monitor_ids) > 1
             else:
                 want_multimon = (setting == "on") if setting else (n_monitors > 1)
-        # An explicit opt-in — AVD_MULTIMON=1 or the Multi-monitor "On" setting —
-        # skips the Wayland squish guard below: the user has chosen multi-monitor
-        # knowing how it can look on Wayland. Auto-detection (more than one monitor,
-        # no explicit choice) stays conservative and falls back.
+        # Explicit All/Selected monitors bypass the conservative XWayland guard.
         multimon_opted_in = forced_multimon or setting in ("on", "selected")
-        # On Wayland (native backend or XWayland) the FreeRDP SDL client can render
-        # the whole remote desktop squished into every per-monitor window instead of
-        # each window's own slice (issue #66), so auto-detection connects on the
-        # primary only and says how to override. Separately, the bundled FreeRDP
+        # The legacy squish workaround (issue #66) applies only to XWayland.
+        # Native Wayland needs no such fallback. Separately, the bundled FreeRDP
         # anchors the layout at the top-left monitor, which works for any primary
         # except a staggered layout where no monitor sits at the top-left corner
         # (it can't be anchored without a negative origin the AVD host stalls on) —
         # that rare case falls back to the primary rather than hang (display.py), for
         # the "On" setting too; AVD_MULTIMON=1 forces past even that (testers).
         if want_multimon:
-            if display.session_is_wayland() and not multimon_opted_in:
+            if (display.session_is_wayland()
+                    and env.get("SDL_VIDEODRIVER") == "x11"
+                    and not multimon_opted_in):
                 want_multimon = False
-                self._toast(tr("Connected on your primary display only. On Wayland the "
-                               "remote desktop can render squished across multiple monitors "
-                               "(issue #66), so the app uses one display by default. To use "
-                               "all monitors anyway, turn on Default settings → "
-                               "Multi-monitor; for correct scaling, log in to an X11/Xorg "
-                               "session."), timeout=14)
+                self._toast(tr("Connected on your primary display only. XWayland can "
+                               "render the remote desktop squished across multiple monitors "
+                               "(issue #66). Select the Wayland display backend or choose "
+                               "All monitors to override."), timeout=14)
             elif ((display.multimon_will_wedge([
                     (monitor.name, monitor.primary, monitor.x, monitor.y,
                      monitor.width, monitor.height)
@@ -3199,9 +3194,16 @@ class AvdApp(Gtk.Application):
         monitor_fixed = Gtk.Fixed()
         monitor_fixed.set_size_request(380, 180)
         monitor_buttons = {}
+
+        def update_monitor_indicator(button, number, identity):
+            indicator = " ✓" if button.get_active() else ""
+            button.set_label(f"{number}{indicator}\n{identity}")
+
         for number, monitor in enumerate(current_monitors, 1):
             identity = monitor.connector or monitor.name
             button = create(Gtk.ToggleButton, label=f"{number}\n{identity}")
+            button.add_css_class("monitor-tile")
+            button.connect("toggled", update_monitor_indicator, number, identity)
             button.set_active(monitor.id in active_ids)
             accessible = tr("Monitor {number}: {name}, {width} by {height} at {x}, {y}").format(
                 number=number, name=identity, width=monitor.width,

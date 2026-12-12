@@ -522,8 +522,12 @@ Both methods write the same setting.
 | `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
 | `AVD_SCHEME_SIGNIN` | On **sovereign clouds** both the *feed* and the *connection-time* sign-in already capture via the broker-redirect OS handler with no copy/paste; this flag is not needed there. `1`/`on` forces that same no-paste capture on **commercial** (both legs) — useful if a firewall blocks the loopback port, or to test the chain. For the connection leg the app hands FreeRDP the token it already holds (skipping the gateway prompt) and auto-catches the session-host redirect. |
 
-Connections are launched over X11/XWayland (`GDK_BACKEND=x11`) because FreeRDP's
-SDL client is unstable on native Wayland; this is automatic.
+On Wayland sessions, connections use native Wayland by default. **Display
+backend** in Default connection settings can select XWayland instead. With
+**Automatic (match monitors)**, native Wayland uses the detected monitor count;
+XWayland retains the primary-display-only fallback for the legacy multi-monitor
+rendering issue (#66). **All monitors** overrides that fallback. X11 sessions
+continue using X11, and the separate unsafe-layout safeguard still applies.
 
 ## Signing in — and why you might be asked again
 

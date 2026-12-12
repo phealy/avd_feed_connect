@@ -41,7 +41,7 @@ def test_staggered_without_corner_monitor_wedges():
     assert display.multimon_will_wedge(mons) is True
 
 
-# session_is_wayland(): multimon is X11-only (issue #66); Wayland falls back to primary.
+# Detect the login session independently of the RDP child's display backend.
 def test_wayland_detected_from_wayland_display(monkeypatch):
     monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
     monkeypatch.delenv("XDG_SESSION_TYPE", raising=False)
@@ -49,8 +49,7 @@ def test_wayland_detected_from_wayland_display(monkeypatch):
 
 
 def test_wayland_detected_from_session_type(monkeypatch):
-    # XWayland: no WAYLAND_DISPLAY in this env, but the login session is Wayland —
-    # still squishes, so still falls back.
+    # XWayland may lack WAYLAND_DISPLAY even though the login session is Wayland.
     monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
     monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
     assert display.session_is_wayland() is True
