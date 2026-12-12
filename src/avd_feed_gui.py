@@ -99,6 +99,9 @@ from avd_feed_connect.gui.tray import TrayIcon  # noqa: E402
 
 from avd_feed_connect.accounts import (  # noqa: E402
     ProfileRegistry, profile_dir, claims_from_token, LOCAL_PROFILE_ID)
+from avd_feed_connect.auth.browser import (  # noqa: E402
+    EDGE_VARIANTS, SIGNIN_BROWSER_KEY, SYSTEM_BROWSER, WEBKIT_BROWSER,
+    BrowserUnavailable, EdgeBrowserManager, migrate_browser_preference)
 from avd_feed_connect.auth.tokens import TokenStore  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
@@ -180,6 +183,15 @@ class AvdApp(Gtk.Application):
         self._gdk_monitor_metadata = []
         self._monitor_model = None
         self._settings = storage.load_settings()   # application-wide defaults and appearance
+        self._edge_browser = EdgeBrowserManager(
+            os.path.dirname(storage.SETTINGS_FILE))
+        selected_browser, unavailable_browser, browser_changed = \
+            migrate_browser_preference(
+                self._settings, self._edge_browser.discovered)
+        self._signin_browser_effective = selected_browser
+        self._signin_browser_unavailable = unavailable_browser
+        if browser_changed:
+            storage.save_settings(self._settings)
         if "_teams_redir_vaapi" in self._settings:
             legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
             for key in ("_teams_redir_hw_encode", "_teams_redir_hw_decode"):
@@ -198,6 +210,10 @@ class AvdApp(Gtk.Application):
         self._sessions = {}           # (account id, resource id) → connection state
         self._tray_toggles = []       # settings-menu tray options (need a tray host)
         self._start_hidden_source = 0  # timeout giving up on "start in the tray"
+
+    def do_shutdown(self):
+        self._edge_browser.close()
+        super().do_shutdown()
 
     def _set_language(self, preference):
         self._changing_language = True
@@ -1139,20 +1155,59 @@ class AvdApp(Gtk.Application):
                 pass
         return session.web_session
 
-    def _use_browser_signin(self):
-        """True when sign-in should go through the system browser (auth-code +
-        PKCE) instead of the embedded WebView. Needed for tenants that enforce
-        certificate-based auth (smart card / CAC / PIV): WebKitGTK has no PKCS#11
-        bridge, so it can't present a client certificate and sign-in fails before
-        the card is ever read (issue #17) — the real browser can. The browser
-        also gives passkeys/FIDO and existing SSO. AVD_BROWSER_SIGNIN forces it
-        on/off; otherwise it's the saved toggle."""
+    def _selected_signin_browser(self, external=False):
+        """Resolve the saved browser without ever launching a missing executable."""
         env = os.environ.get("AVD_BROWSER_SIGNIN", "").strip().lower()
         if env in ("1", "true", "yes", "on"):
-            return True
+            return SYSTEM_BROWSER
         if env in ("0", "false", "no", "off"):
-            return False
-        return bool(self._settings.get("_browser_signin", False))
+            return WEBKIT_BROWSER if not external else SYSTEM_BROWSER
+        selected, unavailable, _ = migrate_browser_preference(
+            self._settings, self._edge_browser.discovered)
+        self._signin_browser_effective = selected
+        self._signin_browser_unavailable = unavailable
+        if external and selected == WEBKIT_BROWSER:
+            return next(
+                (variant.key for variant in EDGE_VARIANTS
+                 if variant.key in self._edge_browser.discovered),
+                SYSTEM_BROWSER)
+        return selected
+
+    def _browser_label(self, key):
+        return next(
+            (tr(choice.label) for choice in self._edge_browser.choices()
+             if choice.key == key), key or tr("unknown browser"))
+
+    def _warn_unavailable_browser(self):
+        if not self._signin_browser_unavailable:
+            return
+        self._toast(tr(
+            "The saved sign-in browser is unavailable. Using {browser}; "
+            "choose an available browser in Default settings.").format(
+                browser=self._browser_label(self._signin_browser_effective)),
+            timeout=14)
+
+    def _launch_auth_browser(self, key, url, lease_box=None):
+        if key == SYSTEM_BROWSER:
+            Gio.AppInfo.launch_default_for_uri(url, None)
+            return
+        if key == WEBKIT_BROWSER:
+            raise BrowserUnavailable(key)
+        if lease_box is not None and lease_box[0] is not None:
+            lease_box[0].open(url)
+        else:
+            lease = self._edge_browser.launch(key, url)
+            if lease_box is not None:
+                lease_box[0] = lease
+
+    def _close_signin_surface(self):
+        if self._signin_dlg is None:
+            return
+        old, self._signin_dlg = self._signin_dlg, None
+        close_browser = getattr(old, "_close_auth_browser", None)
+        if close_browser is not None:
+            close_browser()
+        old.destroy()
 
     def _interactive_signin(self, session=None):
         # Device-code is kept as a hidden fallback (AVD_DEVICE_CODE=1) for the
@@ -1161,8 +1216,10 @@ class AvdApp(Gtk.Application):
         if os.environ.get("AVD_DEVICE_CODE", "").strip().lower() in ("1", "true", "yes", "on"):
             self._devicecode_signin(session)
             return
-        if self._use_browser_signin():
-            self._browser_signin(session)
+        browser = self._selected_signin_browser()
+        self._warn_unavailable_browser()
+        if browser != WEBKIT_BROWSER:
+            self._browser_signin(session, browser)
             return
         session = session or self.current
         if session is None:
@@ -1174,8 +1231,7 @@ class AvdApp(Gtk.Application):
         # down and start fresh, so closing and reopening is always a clean slate
         # (the user's rule: close must close, reopen must resume from clean).
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
         verifier = _b64url(secrets.token_bytes(64))
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
         state = secrets.token_urlsafe(16)
@@ -1202,6 +1258,7 @@ class AvdApp(Gtk.Application):
         # a standalone top-level, since a modal dialog needs a visible parent.
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"), transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(520, 640)
         # Shared PERSISTENT session (SSO cookies kept on disk) so a re-auth is a
         # click-through and the connection-time token can be fetched silently.
@@ -1313,17 +1370,15 @@ class AvdApp(Gtk.Application):
     def _start_browser_signin(self):
         """Hero shortcut: switch to system-browser sign-in and start it. Sticky,
         because a tenant that needs it (certificate-based auth) needs it for
-        every re-auth, and the toggle is reversible in Default settings."""
-        self._settings["_browser_signin"] = True
+        every re-auth, and the selector is reversible in Default settings."""
+        self._settings[SIGNIN_BROWSER_KEY] = SYSTEM_BROWSER
+        self._signin_browser_effective = SYSTEM_BROWSER
+        self._signin_browser_unavailable = None
         storage.save_settings(self._settings)
         self._interactive_signin()
 
-    def _browser_signin(self, session=None):
-        """System-browser auth-code + PKCE sign-in (issue #17). Opens the real
-        browser so a smart card / certificate can be used, and captures the code
-        on a loopback redirect. If the loopback can't bind or isn't a registered
-        redirect for the client, the user falls back to pasting the final URL —
-        the OOB nativeclient flow, exactly like FreeRDP's 'Browse to:'."""
+    def _browser_signin(self, session=None, browser=None):
+        """External-browser auth-code + PKCE sign-in (issue #17)."""
         session = session or self.current
         if session is None:
             self._add_account()
@@ -1331,8 +1386,7 @@ class AvdApp(Gtk.Application):
         if session.removed:
             return
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
 
         verifier = _b64url(secrets.token_bytes(64))
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
@@ -1352,10 +1406,13 @@ class AvdApp(Gtk.Application):
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"),
                      transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(480, -1)
         self._signin_dlg = dlg
         done = [False]
         server_ref = [None]
+        browser_lease = [None]
+        browser = browser or self._selected_signin_browser(external=True)
         redirect_used = [None]   # which redirect_uri the current authorize used
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1420,6 +1477,12 @@ class AvdApp(Gtk.Application):
                 threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()),
                                  daemon=True).start()
 
+        def close_browser():
+            if browser_lease[0] is not None:
+                browser_lease[0].close()
+                browser_lease[0] = None
+        dlg._close_auth_browser = close_browser
+
         def on_code_main(qs):
             if not done[0] and self._signin_dlg is dlg:
                 self._browser_complete(session, dlg, verifier, redirect_used[0],
@@ -1445,9 +1508,16 @@ class AvdApp(Gtk.Application):
 
         def launch(url):
             try:
-                Gio.AppInfo.launch_default_for_uri(url, None)
-            except Exception:
-                pass
+                self._launch_auth_browser(browser, url, browser_lease)
+                return True
+            except Exception as error:
+                status.set_text(tr(
+                    "Could not open {browser}. Choose another sign-in browser "
+                    "in Default settings.").format(
+                        browser=self._browser_label(browser)))
+                print(f"Could not launch sign-in browser: {type(error).__name__}",
+                      file=sys.stderr)
+                return False
 
         def begin_paste(*_):
             shutdown_server()
@@ -1513,11 +1583,13 @@ class AvdApp(Gtk.Application):
             if self._pending_scheme and self._pending_scheme[0] == state:
                 self._pending_scheme = None
             shutdown_server()
+            close_browser()
             if not done[0]:
                 session.pending_launch = None
                 self._discard_add(session)
         dlg.connect("destroy", on_closed)
-        dlg.connect("close-request", lambda w: (w.destroy(), True)[1])
+        dlg.connect("close-request",
+                    lambda w: (close_browser(), w.destroy(), True)[2])
 
         # Loopback auto-capture (http://localhost:<port>) only works where that
         # redirect is registered for the public MS Remote Desktop client. On
@@ -1552,6 +1624,9 @@ class AvdApp(Gtk.Application):
         shutdown_server()
         if self._signin_dlg is dlg:
             self._signin_dlg = None
+        close_browser = getattr(dlg, "_close_auth_browser", None)
+        if close_browser is not None:
+            close_browser()
         dlg.destroy()
         if message is not None:
             self._signin_failed(session, message)
@@ -1590,12 +1665,12 @@ class AvdApp(Gtk.Application):
         # Same single-surface contract as the WebView flow: tear any existing
         # sign-in window down so closing and reopening is always a clean slate.
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
 
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"),
                      transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(460, -1)
         self._signin_dlg = dlg
         cancelled = threading.Event()
@@ -1754,6 +1829,9 @@ class AvdApp(Gtk.Application):
         session = self.current
         if session is None:
             return
+        if (self._signin_dlg is not None
+                and getattr(self._signin_dlg, "_auth_session", None) is session):
+            self._close_signin_surface()
         session.close()
         if session.refresh_source:
             GLib.source_remove(session.refresh_source)
@@ -2772,7 +2850,7 @@ class AvdApp(Gtk.Application):
         return dst
 
     def _resolve_aad_browser(self, master, url, res, session, attempt=None):
-        """Service a connection-time 'Browse to:' prompt through the SYSTEM
+        """Service a connection-time 'Browse to:' prompt through an external
         browser instead of the embedded WebView, so a smart card / CAC
         certificate can be presented (the WebView can't — issue #17). FreeRDP
         stays blocked on stdin while the user signs in and pastes the final
@@ -2795,12 +2873,22 @@ class AvdApp(Gtk.Application):
         scheme = self._scheme_connect(session)
         waiter_box = [None]
         done = [False]
+        browser_lease = [None]
+        browser = self._selected_signin_browser(external=True)
+        self._warn_unavailable_browser()
 
         def launch(target):
             try:
-                Gio.AppInfo.launch_default_for_uri(target, None)
-            except Exception:
-                pass
+                self._launch_auth_browser(browser, target, browser_lease)
+                return True
+            except Exception as error:
+                self._error(tr(
+                    "Could not open {browser}. Choose another sign-in browser "
+                    "in Default settings.").format(
+                        browser=self._browser_label(browser)))
+                print(f"Could not launch sign-in browser: {type(error).__name__}",
+                      file=sys.stderr)
+                return False
 
         parent = self.win if self.win and self.win.get_visible() else None
         win = create(Gtk.Window,
@@ -2849,6 +2937,9 @@ class AvdApp(Gtk.Application):
                     pass
             if attempt is not None and attempt.close_auth is close_auth:
                 attempt.close_auth = None
+            if browser_lease[0] is not None:
+                browser_lease[0].close()
+                browser_lease[0] = None
             if redirect_uri and not session.removed and (attempt is None or attempt.active()):
                 try:
                     os.write(master, (redirect_uri + "\n").encode())
@@ -3418,14 +3509,41 @@ class AvdApp(Gtk.Application):
             dialog.select_folder(parent, None, on_selected)
         share_browse.connect("clicked", choose_share_folder)
 
-        # Sign-in browser identity (User-Agent). Lets a tenant that blocks Linux
-        # at sign-in via Conditional Access be satisfied by posing as Edge/Chrome
-        # on Windows (issue #28). Stored value is the literal UA string; "Custom…"
-        # reveals an entry. It is account-wide (Default only, not per resource):
-        # every sign-in webview shares one SSO session, so a per-resource identity
-        # that differed from the account's would just fail to connect.
+        # Account-wide sign-in browser and embedded-WebKit identity.
         ua_dd = None
         if res is None:
+            browser_choices = self._edge_browser.choices()
+            browser_keys = [choice.key for choice in browser_choices]
+            browser_dd = create(
+                Gtk.DropDown,
+                model=strings([tr(choice.label) for choice in browser_choices]))
+            selected_browser, unavailable_browser, _ = \
+                migrate_browser_preference(
+                    self._settings, self._edge_browser.discovered)
+            self._signin_browser_effective = selected_browser
+            self._signin_browser_unavailable = unavailable_browser
+            browser_dd.set_selected(
+                browser_keys.index(selected_browser)
+                if selected_browser in browser_keys else 0)
+            box.append(self._form_row(tr("Sign-in browser"), browser_dd))
+
+            unavailable_note = create(Gtk.Label, xalign=0, wrap=True)
+            unavailable_note.add_css_class("error")
+            unavailable_note.set_visible(bool(self._signin_browser_unavailable))
+            if self._signin_browser_unavailable:
+                unavailable_note.set_label(tr(
+                    "Your saved sign-in browser is unavailable. Select an "
+                    "available browser; the first available option is used "
+                    "until you do."))
+
+            browser_note = create(Gtk.Label, xalign=0, wrap=True,
+                label=tr("Edge app mode uses a dedicated persistent profile for "
+                         "passkeys and sign-in state. The system browser opens "
+                         "an external window."))
+            browser_note.add_css_class("tile-sub")
+
+            # Lets a tenant that blocks Linux at sign-in via Conditional Access
+            # be satisfied by posing as Edge/Chrome on Windows (issue #28).
             uav = cur.get("user_agent", "auto")
             ua_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.UA_LABELS]))
             ua_entry = Gtk.Entry()
@@ -3436,31 +3554,32 @@ class AvdApp(Gtk.Application):
             else:
                 ua_dd.set_selected(len(storage.UA_LABELS) - 1)   # "Custom…"
                 bind(ua_entry, 'text', uav)
-            box.append(self._form_row(tr("Sign-in browser"), ua_dd))
+            ua_row = self._form_row(tr("Sign in user-agent"), ua_dd)
+            box.append(ua_row)
             ua_entry_row = self._form_row(tr("Custom identity"), ua_entry)
-            ua_entry_row.set_visible(ua_dd.get_selected() == len(storage.UA_LABELS) - 1)
             box.append(ua_entry_row)
-            ua_dd.connect(
-                "notify::selected",
-                lambda dd, *_: ua_entry_row.set_visible(
-                    dd.get_selected() == len(storage.UA_LABELS) - 1))
+            box.append(unavailable_note)
+            box.append(browser_note)
 
-            # Browser (device-code) sign-in. App-wide, applied immediately like
-            # Language — needed for certificate-based auth the WebView can't do
-            # (issue #17). The embedded sign-in window has no PKCS#11 bridge, so
-            # a smart card / CAC / PIV can't be presented there.
-            dc_check = create(Gtk.CheckButton, label=tr("Use the system browser to sign in"))
-            dc_check.set_active(bool(self._settings.get("_browser_signin", False)))
-            dc_check.connect("toggled", lambda c, *_: (
-                self._settings.__setitem__("_browser_signin", c.get_active()),
-                storage.save_settings(self._settings)))
-            box.append(dc_check)
-            dc_note = create(Gtk.Label, xalign=0, wrap=True,
-                label=tr("Required for certificate-based (CBA) sign-in — the built-in "
-                         "sign-in window can't present a smart card. The app shows a code "
-                         "to enter in your browser."))
-            dc_note.add_css_class("tile-sub")
-            box.append(dc_note)
+            def update_user_agent_visibility(*_):
+                embedded = browser_keys[browser_dd.get_selected()] == WEBKIT_BROWSER
+                ua_row.set_visible(embedded)
+                ua_entry_row.set_visible(
+                    embedded and
+                    ua_dd.get_selected() == len(storage.UA_LABELS) - 1)
+
+            def change_browser(dropdown, *_):
+                chosen = browser_keys[dropdown.get_selected()]
+                self._settings[SIGNIN_BROWSER_KEY] = chosen
+                self._signin_browser_effective = chosen
+                self._signin_browser_unavailable = None
+                unavailable_note.set_visible(False)
+                storage.save_settings(self._settings)
+                update_user_agent_visibility()
+
+            browser_dd.connect("notify::selected", change_browser)
+            ua_dd.connect("notify::selected", update_user_agent_visibility)
+            update_user_agent_visibility()
 
         extra_entry = Gtk.Entry()
         bind(extra_entry, 'text', cur.get("extra_args", ""))

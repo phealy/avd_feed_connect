@@ -43,6 +43,7 @@ finish-args:
   - --talk-name=org.kde.StatusNotifierWatcher   # tray icon
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets         # login keyring (libsecret) for the refresh token
+  - --talk-name=org.freedesktop.Flatpak         # launch selected host Edge in isolated app mode
   - --env=LD_LIBRARY_PATH=/app/lib
 
 # NOTE on ffmpeg: FreeRDP is built WITH_FFMPEG against the GNOME runtime's own

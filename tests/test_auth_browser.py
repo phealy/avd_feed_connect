@@ -1,0 +1,97 @@
+import os
+
+from avd_feed_connect.auth import browser
+
+
+def test_edge_detection_and_choices_use_requested_order(monkeypatch):
+    installed = {
+        "microsoft-edge-stable": "/bin/stable",
+        "microsoft-edge-canary": "/bin/canary",
+        "microsoft-edge-dev": "/bin/dev",
+    }
+    monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
+    found = browser.discover_edge_variants(which=installed.get)
+    assert list(found) == ["edge-stable", "edge-canary", "edge-dev"]
+    assert [choice.key for choice in browser.browser_choices(found)] == [
+        "edge-stable", "edge-canary", "edge-dev", "webkit", "system"]
+
+
+def test_browser_preference_migration_defaults_and_unavailable_fallback():
+    discovered = {"edge-stable": "/bin/edge"}
+    for legacy, expected in ((True, "system"), (False, "webkit")):
+        settings = {"_browser_signin": legacy}
+        selected, unavailable, changed = browser.migrate_browser_preference(
+            settings, discovered)
+        assert (selected, unavailable, changed) == (expected, None, True)
+        assert settings == {"_signin_browser": expected}
+
+    settings = {}
+    assert browser.migrate_browser_preference(settings, discovered) == (
+        "edge-stable", None, True)
+    assert settings["_signin_browser"] == "edge-stable"
+
+    settings = {"_signin_browser": "edge-dev"}
+    assert browser.migrate_browser_preference(settings, discovered) == (
+        "edge-stable", "edge-dev", False)
+    assert settings["_signin_browser"] == "edge-dev"
+
+    settings = {}
+    assert browser.migrate_browser_preference(settings, {}) == (
+        "webkit", None, True)
+
+
+class _Process:
+    def __init__(self, pid):
+        self.pid = pid
+        self.running = True
+
+    def poll(self):
+        return None if self.running else 0
+
+
+def test_edge_app_mode_reuses_profile_and_owns_only_its_processes(
+        tmp_path, monkeypatch):
+    commands = []
+    processes = []
+
+    def popen(command, **kwargs):
+        commands.append((command, kwargs))
+        process = _Process(200 + len(processes))
+        processes.append(process)
+        return process
+
+    killed = []
+    monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
+    monkeypatch.setattr(
+        browser.os, "killpg",
+        lambda pid, sig: (killed.append((pid, sig)),
+                          setattr(processes[pid - 200], "running", False)))
+    manager = browser.EdgeBrowserManager(
+        str(tmp_path), {"edge-stable": "/bin/edge"}, popen=popen)
+
+    first = manager.launch("edge-stable", "https://example.test/one")
+    second = manager.launch("edge-stable", "https://example.test/two")
+    profile_args = [
+        next(arg for arg in command if arg.startswith("--user-data-dir="))
+        for command, _ in commands]
+    assert profile_args[0] == profile_args[1]
+    assert profile_args[0].endswith(
+        os.path.join("signin-browser", "edge-stable"))
+    assert "--app=https://example.test/one" in commands[0][0]
+    assert commands[0][1]["start_new_session"] is True
+
+    first.close()
+    assert killed == []
+    second.close()
+    assert [pid for pid, _ in killed] == [200, 201]
+    assert 999 not in [pid for pid, _ in killed]
+
+
+def test_unavailable_edge_is_never_spawned(tmp_path):
+    manager = browser.EdgeBrowserManager(str(tmp_path), {}, popen=lambda *_a, **_k: None)
+    try:
+        manager.launch("edge-dev", "https://example.test")
+    except browser.BrowserUnavailable as error:
+        assert str(error) == "edge-dev"
+    else:
+        raise AssertionError("unavailable browser was launched")
