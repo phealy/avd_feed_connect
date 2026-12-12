@@ -326,7 +326,7 @@ FreeRDP's own `~/.config/freerdp/sdl-freerdp.json` (`SDL_KeyModMask`) on each
 connect; **Automatic** leaves that file untouched.
 
 **Sign-in browser.** Default settings lists installed Microsoft Edge variants
-first (stable, beta, canary, then dev), followed by the embedded WebKitGTK window and
+first (stable, beta, then dev), followed by the embedded WebKitGTK window and
 the system browser. Edge opens the authorization page in app mode with a
 dedicated persistent profile stored beside the app settings, so its passkeys and
 sign-in state can be reused without sharing or closing your normal Edge windows.

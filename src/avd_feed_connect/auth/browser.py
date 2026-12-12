@@ -25,7 +25,6 @@ class EdgeVariant:
 EDGE_VARIANTS = (
     EdgeVariant("edge-stable", "Edge app window", "microsoft-edge-stable"),
     EdgeVariant("edge-beta", "Edge (beta) app mode", "microsoft-edge-beta"),
-    EdgeVariant("edge-canary", "Edge (canary) app mode", "microsoft-edge-canary"),
     EdgeVariant("edge-dev", "Edge (dev) app mode", "microsoft-edge-dev"),
 )
 
