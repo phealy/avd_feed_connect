@@ -249,7 +249,7 @@ override it, the easiest way is right inside the app.
 #### In-app settings (no terminal, remembered per workspace)
 
 - **Per workspace:** right-click a workspace tile → set its **Display scale**,
-  **Monitors** (single / all / automatic), **Server certificate**, **Session
+  **Monitors** (single / all / selected / automatic), **Server certificate**, **Session
   authentication**, **Shared folder**, **Client shortcuts**, and any **Advanced
   flags** — plus, on a **RemoteApp** tile only, **Open RemoteApp as**. These are
   remembered per resource, so a RemoteApp and a full Desktop can differ.
@@ -259,6 +259,12 @@ override it, the easiest way is right inside the app.
 
 Precedence is: a workspace's own setting → your Default settings → automatic
 detection. (Environment variables, below, override even these — for scripting.)
+
+**Selected monitors.** Pick **Monitors → Selected monitors** to choose screens
+from a diagram of the current physical arrangement. The app uses FreeRDP's real
+SDL monitor IDs rather than GTK's enumeration order. Selections are cached by
+connector/name, effective geometry/orientation, and arrangement, so laptop-only and
+docked layouts retain separate choices and reconnect safely if SDL IDs change.
 
 **Server certificate (verify / don't verify).** By default the app **verifies
 the session host's certificate**, pinning it on first connect (FreeRDP's

@@ -15,7 +15,154 @@ under a pure Wayland session, where this breakage does not occur the same way).
 """
 
 import ctypes
+import hashlib
+import json
 import os
+import re
+import subprocess
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Monitor:
+    """One SDL display as addressed by FreeRDP's ``/monitors:`` option."""
+
+    id: int
+    name: str
+    primary: bool
+    x: int
+    y: int
+    width: int
+    height: int
+    scale: float = 1.0
+    connector: str = ""
+
+    @property
+    def orientation(self):
+        if self.width == self.height:
+            return "square"
+        return "portrait" if self.height > self.width else "landscape"
+
+
+_SDL_MONITOR_RE = re.compile(
+    r"^\s*(?P<primary>\*)?\s*\[(?P<id>\d+)\]\s*"
+    r"\[(?P<name>.*)\]\s+(?P<width>\d+)x(?P<height>\d+)\s+"
+    r"\+(?P<x>-?\d+)\+(?P<y>-?\d+)\s*$"
+)
+_CONNECTOR_RE = re.compile(
+    r"(?:^|\s)((?:eDP|DP|HDMI|DVI|VGA|Virtual|Unknown)-[A-Za-z0-9.-]+)$",
+    re.IGNORECASE)
+
+
+def parse_freerdp_monitors(output):
+    """Parse SDL3 FreeRDP ``/list:monitor`` output.
+
+    SDL display IDs are deliberately retained: GDK's monitor-list order is not
+    the ID namespace consumed by ``/monitors:``.
+    """
+    monitors = []
+    for line in (output or "").splitlines():
+        match = _SDL_MONITOR_RE.match(line)
+        if not match:
+            continue
+        values = match.groupdict()
+        name = values["name"].strip() or "?"
+        connector = _CONNECTOR_RE.search(name)
+        monitors.append(Monitor(
+            id=int(values["id"]), name=name,
+            primary=bool(values["primary"]), x=int(values["x"]), y=int(values["y"]),
+            width=int(values["width"]), height=int(values["height"]),
+            connector=connector.group(1) if connector else ""))
+    return monitors
+
+
+def freerdp_monitors(sdl, backend=None, timeout=5):
+    """Return the displays and real SDL IDs reported by the bundled client."""
+    env = dict(os.environ)
+    if backend in ("wayland", "x11"):
+        env["SDL_VIDEODRIVER"] = backend
+        env["GDK_BACKEND"] = backend
+    try:
+        result = subprocess.run(
+            [sdl, "/list:monitor"], env=env, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return parse_freerdp_monitors(result.stdout)
+
+
+def monitor_key(monitor):
+    """Stable identity within a layout, independent of SDL enumeration IDs."""
+    identity = monitor.connector or monitor.name
+    return json.dumps([
+        identity, monitor.x, monitor.y, monitor.width, monitor.height,
+        round(monitor.scale, 3), monitor.orientation,
+    ], separators=(",", ":"), ensure_ascii=False)
+
+
+def monitor_layout_key(monitors):
+    """Stable cache key for one physical arrangement (docked/undocked, etc.)."""
+    if not monitors:
+        return ""
+    min_x = min(monitor.x for monitor in monitors)
+    min_y = min(monitor.y for monitor in monitors)
+    values = sorted([
+        monitor.connector or monitor.name,
+        monitor.x - min_x, monitor.y - min_y,
+        monitor.width, monitor.height, round(monitor.scale, 3),
+        monitor.orientation,
+    ] for monitor in monitors)
+    encoded = json.dumps(values, separators=(",", ":"), ensure_ascii=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def selected_monitor_ids(monitors, saved_layouts):
+    """Resolve saved stable identities to current SDL IDs.
+
+    A previously unseen layout defaults to every display. A corrupt/empty saved
+    selection, or one whose identities no longer match, safely falls back to the
+    primary display (then the first display) instead of applying stale IDs.
+    """
+    monitors = list(monitors or ())
+    if not monitors:
+        return []
+    layout = monitor_layout_key(monitors)
+    if layout not in (saved_layouts or {}):
+        selected = list(monitors)
+    else:
+        keys = set((saved_layouts or {}).get(layout) or ())
+        selected = [monitor for monitor in monitors if monitor_key(monitor) in keys]
+        if not selected:
+            selected = [next((monitor for monitor in monitors if monitor.primary),
+                             monitors[0])]
+    selected.sort(key=lambda monitor: (not monitor.primary, monitor.y, monitor.x,
+                                       monitor.name, monitor.id))
+    return [monitor.id for monitor in selected]
+
+
+def monitor_diagram_boxes(monitors, width=380, height=180, padding=8):
+    """Scale a monitor arrangement into diagram coordinates, preserving offsets."""
+    monitors = list(monitors or ())
+    if not monitors:
+        return {}
+    min_x = min(monitor.x for monitor in monitors)
+    min_y = min(monitor.y for monitor in monitors)
+    max_x = max(monitor.x + monitor.width for monitor in monitors)
+    max_y = max(monitor.y + monitor.height for monitor in monitors)
+    span_x, span_y = max(1, max_x - min_x), max(1, max_y - min_y)
+    factor = min((width - 2 * padding) / span_x, (height - 2 * padding) / span_y)
+    offset_x = (width - span_x * factor) / 2
+    offset_y = (height - span_y * factor) / 2
+    return {
+        monitor.id: (
+            round(offset_x + (monitor.x - min_x) * factor),
+            round(offset_y + (monitor.y - min_y) * factor),
+            max(44, round(monitor.width * factor)),
+            max(32, round(monitor.height * factor)),
+        )
+        for monitor in monitors
+    }
 
 
 class _XRRMonitorInfo(ctypes.Structure):
