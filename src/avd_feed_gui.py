@@ -53,6 +53,10 @@ import uuid
 # avd_feed_connect.http (see below), and `import http.server` would shadow it.
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+if __name__ == "__main__" and any(arg.startswith("--cmdInFd=") for arg in sys.argv[1:]):
+    from avd_feed_connect.rdp.token_provider import run_helper
+    sys.exit(run_helper(sys.argv[1:]))
+
 # Software-composite WebKit (our sign-in webview) instead of the DMABUF/GBM
 # GPU path. That path fails to allocate a GBM buffer on some GPUs/drivers
 # (notably under XWayland / in the Flatpak sandbox, and after repeated webviews
