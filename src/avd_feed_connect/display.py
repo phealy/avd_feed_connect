@@ -20,7 +20,7 @@ import json
 import os
 import re
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -90,6 +90,27 @@ def freerdp_monitors(sdl, backend=None, timeout=5):
     except (OSError, subprocess.SubprocessError):
         return []
     return parse_freerdp_monitors(result.stdout)
+
+
+def enrich_monitors(monitors, metadata):
+    """Attach GDK identity/scale by geometry, never by enumeration position."""
+    metadata = list(metadata or ())
+    enriched = []
+    for monitor in monitors:
+        matches = [
+            item for item in metadata
+            if tuple(item.get(key) for key in ("x", "y", "width", "height"))
+            == (monitor.x, monitor.y, monitor.width, monitor.height)
+        ]
+        if len(matches) != 1:
+            enriched.append(monitor)
+            continue
+        item = matches[0]
+        enriched.append(replace(
+            monitor,
+            connector=str(item.get("connector") or monitor.connector),
+            scale=float(item.get("scale") or monitor.scale)))
+    return enriched
 
 
 def monitor_key(monitor):

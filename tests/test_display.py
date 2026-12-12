@@ -94,6 +94,22 @@ def test_layout_and_selection_survive_sdl_id_reordering():
     assert display.selected_monitor_ids(reordered, cache) == [41]
 
 
+def test_gdk_metadata_matches_by_geometry_not_enumeration_order():
+    monitors = [
+        Monitor(3, "SDL left", True, 0, 0, 1920, 1080),
+        Monitor(9, "SDL right", False, 1920, 0, 2560, 1440),
+    ]
+    metadata = [
+        {"connector": "DP-2", "x": 1920, "y": 0, "width": 2560,
+         "height": 1440, "scale": 2},
+        {"connector": "eDP-1", "x": 0, "y": 0, "width": 1920,
+         "height": 1080, "scale": 1},
+    ]
+    enriched = display.enrich_monitors(monitors, metadata)
+    assert [(monitor.id, monitor.connector, monitor.scale)
+            for monitor in enriched] == [(3, "eDP-1", 1), (9, "DP-2", 2)]
+
+
 def test_docked_and_undocked_layouts_keep_independent_selections():
     laptop = [Monitor(7, "eDP-1", True, 0, 0, 1920, 1200, connector="eDP-1")]
     docked = laptop + [
