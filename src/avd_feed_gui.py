@@ -177,6 +177,8 @@ class AvdApp(Gtk.Application):
         self._signout_item = None
         self._scale = 1             # client display scale factor (1 or 2 = HiDPI)
         self._n_monitors = 1        # how many monitors the compositor reports
+        self._gdk_monitor_metadata = []
+        self._monitor_model = None
         self._settings = storage.load_settings()   # application-wide defaults and appearance
         if "_teams_redir_vaapi" in self._settings:
             legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
@@ -485,8 +487,24 @@ class AvdApp(Gtk.Application):
         try:
             mons = Gdk.Display.get_default().get_monitors()
             self._n_monitors = max(1, mons.get_n_items())
+            metadata = []
+            for index in range(mons.get_n_items()):
+                monitor = mons.get_item(index)
+                geometry = monitor.get_geometry()
+                connector = getattr(monitor, "get_connector", lambda: None)()
+                metadata.append({
+                    "connector": connector or "",
+                    "x": geometry.x, "y": geometry.y,
+                    "width": geometry.width, "height": geometry.height,
+                    "scale": monitor.get_scale_factor() or 1,
+                })
+            self._gdk_monitor_metadata = metadata
+            if self._monitor_model is None:
+                self._monitor_model = mons
+                mons.connect("items-changed", lambda *_: self._detect_displays())
         except Exception:
             mons, self._n_monitors = None, 1
+            self._gdk_monitor_metadata = []
         try:
             if self.win.get_mapped() or not mons:
                 self._scale = self.win.get_scale_factor() or 1
@@ -498,7 +516,8 @@ class AvdApp(Gtk.Application):
     def _freerdp_monitors(self, backend=None):
         """Probe SDL's display namespace; its IDs, unlike GDK order, are valid for
         FreeRDP's /monitors option."""
-        return display.freerdp_monitors(config.SDL, backend=backend)
+        monitors = display.freerdp_monitors(config.SDL, backend=backend)
+        return display.enrich_monitors(monitors, self._gdk_monitor_metadata)
 
     def _monitor_layouts(self, res, session=None):
         """Return the cache belonging to the setting that selected monitor mode."""
