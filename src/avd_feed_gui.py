@@ -86,7 +86,7 @@ from avd_feed_connect.gui.workspaces import select_backend as workspace_backend 
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
 from avd_feed_connect.rdp.resources import local_resource  # noqa: E402
 from avd_feed_connect.rdp.attempt import ConnectionAttempt  # noqa: E402
-from avd_feed_connect.rdp.token_provider import serve_session_tokens  # noqa: E402
+from avd_feed_connect.rdp.token_provider import SessionTokenHelper  # noqa: E402
 from avd_feed_connect.rdp.launcher import (  # noqa: E402
     apply_client_hotkeys, apply_display_backend_env, apply_teams_video_env,
     build_display_args, drive_redirect_args,
@@ -2357,18 +2357,17 @@ class AvdApp(Gtk.Application):
                 self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
                 return
             master, slave = pty.openpty()
-            provider = transport = None
+            provider = None
             try:
-                pass_fds = ()
                 env.pop("FREERDP_AAD_TOKEN_FD", None)
+                env.pop("AVD_AAD_AUTH_SOCKET", None)
                 if not nla and not session.local:
-                    import socket
-                    provider, transport = socket.socketpair()
-                    env["FREERDP_AAD_TOKEN_FD"] = str(transport.fileno())
-                    pass_fds = (transport.fileno(),)
+                    provider = SessionTokenHelper()
+                    env["AVD_AAD_AUTH_SOCKET"] = provider.path
+                    argv.append("/azure:auth-helper:" + os.path.abspath(__file__))
                 proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True,
-                                        close_fds=True, pass_fds=pass_fds)
+                                        close_fds=True)
                 attempt.attach(proc)
             except Exception as error:
                 if provider is not None:
@@ -2383,13 +2382,11 @@ class AvdApp(Gtk.Application):
                 self._error(tr("Could not launch FreeRDP: {error}").format(error=error))
                 return
             finally:
-                if transport is not None:
-                    transport.close()
                 os.close(slave)
         if provider is not None:
             threading.Thread(
-                target=serve_session_tokens,
-                args=(provider, session,
+                target=provider.serve,
+                args=(session,
                       lambda: not session.removed and attempt.active() and proc.poll() is None),
                 daemon=True).start()
         def publish():

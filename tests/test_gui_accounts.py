@@ -1158,7 +1158,8 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     fake.write_text('#!/usr/bin/python3\nimport os, sys\n'
                     'print(" ".join(sys.argv[1:]), flush=True)\n'
                     'print("backend=" + os.environ.get("SDL_VIDEODRIVER", ""), flush=True)\n'
-                    'print("token-channel=" + str("FREERDP_AAD_TOKEN_FD" in os.environ), flush=True)\n'
+                    'assert "FREERDP_AAD_TOKEN_FD" not in os.environ\n'
+                    'print("token-channel=" + str("AVD_AAD_AUTH_SOCKET" in os.environ), flush=True)\n'
                     'print("wayland=" + os.environ.get("WAYLAND_DISPLAY", ""), flush=True)\n')
     fake.chmod(0o755)
     monkeypatch.setattr(gui.config, 'SDL', str(fake))
@@ -1198,13 +1199,14 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     fake = tmp_path / 'client'
     fake.write_text(
         '#!/usr/bin/python3\n'
-        'import json, os, socket, struct\n'
-        'with socket.socket(fileno=int(os.environ["FREERDP_AAD_TOKEN_FD"])) as s:\n'
+        'import json, os, socket\n'
+        'with socket.socket(socket.AF_UNIX) as s:\n'
         ' s.settimeout(3)\n'
-        ' data=json.dumps({"scope":"host-scope","req_cnf":"connection-key"}).encode()\n'
-        ' s.sendall(struct.pack("!I",len(data))+data)\n'
-        ' size,=struct.unpack("!I",s.recv(4,socket.MSG_WAITALL))\n'
-        ' response=json.loads(s.recv(size,socket.MSG_WAITALL))\n'
+        ' s.connect(os.environ["AVD_AAD_AUTH_SOCKET"])\n'
+        ' data=json.dumps({"jsonrpc":"2.0","id":1,"method":"acquire_token",'
+        '"params":{"scope":"host-scope","req_cnf":"connection-key"}}).encode()\n'
+        ' s.sendall(data+b"\\n")\n'
+        ' response=json.loads(s.makefile("rb").readline()).get("result",{})\n'
         f' assert response.get("access_token")=={token!r}\n'
         'if response.get("access_token"):\n'
         ' print("silent-auth-ok",flush=True)\n'
