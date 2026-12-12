@@ -102,6 +102,55 @@ class BrowserUnavailable(RuntimeError):
     pass
 
 
+class BrowserProfileInUse(RuntimeError):
+    pass
+
+
+class BrowserLaunchError(RuntimeError):
+    pass
+
+
+_BROWSER_ENV_KEYS = (
+    "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "HOME", "LANG", "LC_ALL",
+    "LOGNAME", "USER", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
+    "XDG_SESSION_TYPE",
+)
+
+
+def _browser_env():
+    env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+    env.update({key: os.environ[key] for key in _BROWSER_ENV_KEYS
+                if os.environ.get(key)})
+    return env
+
+
+def _profile_lock_active(profile, run=subprocess.run):
+    lock = os.path.join(profile, "SingletonLock")
+    if not os.path.lexists(lock):
+        return False
+    try:
+        pid = int(os.readlink(lock).rsplit("-", 1)[1])
+    except (OSError, ValueError, IndexError):
+        return True
+    host = _flatpak_host_prefix()
+    if host:
+        try:
+            return run(
+                host + ["kill", "-0", str(pid)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, env=_browser_env(),
+                timeout=1, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
 class EdgeBrowserLease:
     def __init__(self, owner, key, token):
         self._owner = owner
@@ -150,16 +199,21 @@ class EdgeBrowserManager:
             raise
         return lease
 
-    def _command(self, key, url):
+    def _profile(self, key):
         profile = os.path.join(self.settings_dir, "signin-browser", key)
         os.makedirs(profile, mode=0o700, exist_ok=True)
         try:
             os.chmod(profile, 0o700)
         except OSError:
             pass
+        return profile
+
+    def _command(self, key, url, profile):
         prefix = _flatpak_host_prefix()
         if prefix:
-            prefix.append("--watch-bus")
+            prefix.extend(["--watch-bus", "--clear-env"])
+            for name, value in _browser_env().items():
+                prefix.append(f"--env={name}={value}")
         return prefix + [
             self.discovered[key],
             "--no-first-run",
@@ -174,12 +228,27 @@ class EdgeBrowserManager:
             instance = self._instances.get(key)
             if instance is None or token not in instance["leases"]:
                 raise RuntimeError("browser lease is not active")
+            has_owned_process = any(
+                process.poll() is None for process in instance["processes"])
+        profile = self._profile(key)
+        if not has_owned_process and _profile_lock_active(profile):
+            raise BrowserProfileInUse(key)
         process = self._popen(
-            self._command(key, url),
+            self._command(key, url, profile),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=_browser_env(),
             start_new_session=True)
+        try:
+            returncode = process.wait(timeout=0.25)
+        except subprocess.TimeoutExpired:
+            returncode = None
+        if returncode is not None:
+            if returncode != 0:
+                raise BrowserLaunchError(key)
+            if not has_owned_process:
+                raise BrowserProfileInUse(key)
         with self._lock:
             instance = self._instances.get(key)
             if instance is None or token not in instance["leases"]:
@@ -192,7 +261,12 @@ class EdgeBrowserManager:
         try:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
-        except (OSError, ProcessLookupError):
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=0.5)
+        except (OSError, ProcessLookupError, subprocess.TimeoutExpired):
             pass
 
     def _release(self, key, token):

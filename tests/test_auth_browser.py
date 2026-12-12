@@ -1,5 +1,7 @@
 import os
+import subprocess
 
+import pytest
 from avd_feed_connect.auth import browser
 
 
@@ -48,6 +50,11 @@ class _Process:
     def poll(self):
         return None if self.running else 0
 
+    def wait(self, timeout=None):
+        if self.running:
+            raise subprocess.TimeoutExpired("edge", timeout)
+        return 0
+
 
 def test_edge_app_mode_reuses_profile_and_owns_only_its_processes(
         tmp_path, monkeypatch):
@@ -79,6 +86,9 @@ def test_edge_app_mode_reuses_profile_and_owns_only_its_processes(
         os.path.join("signin-browser", "edge-stable"))
     assert "--app=https://example.test/one" in commands[0][0]
     assert commands[0][1]["start_new_session"] is True
+    assert "AVD_TEST_SECRET" not in commands[0][1]["env"]
+    assert not any("example.test" in value
+                   for value in commands[0][1]["env"].values())
 
     first.close()
     assert killed == []
@@ -95,3 +105,65 @@ def test_unavailable_edge_is_never_spawned(tmp_path):
         assert str(error) == "edge-dev"
     else:
         raise AssertionError("unavailable browser was launched")
+
+
+def test_unowned_dedicated_profile_is_not_forwarded_into(
+        tmp_path, monkeypatch):
+    profile = tmp_path / "signin-browser" / "edge-stable"
+    profile.mkdir(parents=True)
+    (profile / "SingletonLock").symlink_to(f"host-{os.getpid()}")
+    monkeypatch.setattr(browser, "_profile_lock_active", lambda _profile: True)
+    manager = browser.EdgeBrowserManager(
+        str(tmp_path), {"edge-stable": "/bin/edge"},
+        popen=lambda *_a, **_k: pytest.fail("must not spawn into an unowned profile"))
+    with pytest.raises(browser.BrowserProfileInUse):
+        manager.launch("edge-stable", "https://example.test")
+
+
+def test_stale_dedicated_profile_lock_allows_repeated_auth(
+        tmp_path, monkeypatch):
+    profile = tmp_path / "signin-browser" / "edge-stable"
+    profile.mkdir(parents=True)
+    (profile / "SingletonLock").symlink_to("host-2147483647")
+    monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
+    manager = browser.EdgeBrowserManager(
+        str(tmp_path), {"edge-stable": "/bin/edge"},
+        popen=lambda *_a, **_k: _Process(350))
+    lease = manager.launch("edge-stable", "https://example.test")
+    lease.close()
+
+
+def test_flatpak_launch_clears_host_environment(tmp_path, monkeypatch):
+    commands = []
+    monkeypatch.setenv("AVD_TEST_SECRET", "not-for-browser")
+    monkeypatch.setattr(
+        browser, "_flatpak_host_prefix",
+        lambda: ["flatpak-spawn", "--host"])
+    manager = browser.EdgeBrowserManager(
+        str(tmp_path), {"edge-stable": "/bin/edge"},
+        popen=lambda command, **kwargs: (
+            commands.append((command, kwargs)) or _Process(400)))
+    lease = manager.launch("edge-stable", "https://example.test")
+    command, kwargs = commands[0]
+    assert "--watch-bus" in command
+    assert "--clear-env" in command
+    assert not any("AVD_TEST_SECRET" in arg for arg in command)
+    assert "AVD_TEST_SECRET" not in kwargs["env"]
+    lease.close()
+
+
+def test_edge_start_failure_releases_ownership(tmp_path, monkeypatch):
+    class FailedProcess:
+        pid = 500
+        def wait(self, timeout=None):
+            return 127
+        def poll(self):
+            return 127
+
+    monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
+    manager = browser.EdgeBrowserManager(
+        str(tmp_path), {"edge-stable": "/missing/edge"},
+        popen=lambda *_a, **_k: FailedProcess())
+    with pytest.raises(browser.BrowserLaunchError):
+        manager.launch("edge-stable", "https://example.test")
+    assert manager._instances == {}
