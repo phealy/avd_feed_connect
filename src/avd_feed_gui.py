@@ -86,8 +86,10 @@ from avd_feed_connect.gui.workspaces import select_backend as workspace_backend 
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
 from avd_feed_connect.rdp.resources import local_resource  # noqa: E402
 from avd_feed_connect.rdp.attempt import ConnectionAttempt  # noqa: E402
+from avd_feed_connect.rdp.token_provider import serve_session_tokens  # noqa: E402
 from avd_feed_connect.rdp.launcher import (  # noqa: E402
-    apply_client_hotkeys, build_display_args, drive_redirect_args,
+    apply_client_hotkeys, apply_display_backend_env, apply_teams_video_env,
+    build_display_args, drive_redirect_args,
     resolve_share_mode, session_log_path,
     HOTKEY_MODIFIER_NAMES, HOTKEY_DEFAULTS, HOTKEY_ACTIONS, HOTKEY_KEYS)
 from avd_feed_connect.rdp.resources import (  # noqa: E402
@@ -180,6 +182,11 @@ class AvdApp(Gtk.Application):
         self._scale = 1             # client display scale factor (1 or 2 = HiDPI)
         self._n_monitors = 1        # how many monitors the compositor reports
         self._settings = storage.load_settings()   # application-wide defaults and appearance
+        if "_teams_redir_vaapi" in self._settings:
+            legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
+            for key in ("_teams_redir_hw_encode", "_teams_redir_hw_decode"):
+                self._settings.setdefault(key, legacy_hardware)
+            storage.save_settings(self._settings)
         self.view_mode = "all" if self._settings.get("_account_view") == "all" else "account"
         configure(self._settings.get("_language", "system"))
         self._signin_dlg = None      # the open sign-in window, if any
@@ -654,6 +661,20 @@ class AvdApp(Gtk.Application):
         cam_cb.set_active(bool(self._settings.get("_teams_redir_camera")))
         cam_cb.set_margin_start(18)
         cam_cb.set_sensitive(teams_ok and bool(self._settings.get("_teams_redir")))
+        hardware_toggles = []
+        for key, label in (("_teams_redir_hw_encode", tr("Hardware video encoding")),
+                           ("_teams_redir_hw_decode", tr("Hardware video decoding"))):
+            cb = create(Gtk.CheckButton, label=label)
+            cb.set_active(bool(self._settings.get(key)))
+            cb.set_margin_start(36)
+            cb.set_sensitive(teams_ok and beta_cb.get_active() and cam_cb.get_active())
+            bind(cb, 'tooltip_text', tr(
+                "Use available Intel, AMD or NVIDIA H.264 acceleration in a separate "
+                "process, with software fallback if the codec fails. GPU-wide hangs "
+                "are not isolated. Off by default; applies to new connections."))
+            cb.connect("toggled",
+                       lambda btn, k=key: self._set_flag(k, btn.get_active()))
+            hardware_toggles.append(cb)
         if not teams_ok:
             for cb in (beta_cb, cam_cb):
                 bind(cb, 'tooltip_text',
@@ -662,10 +683,17 @@ class AvdApp(Gtk.Application):
         def _on_teams_beta(btn):
             self._set_flag("_teams_redir", btn.get_active())
             cam_cb.set_sensitive(teams_ok and btn.get_active())
+            for cb in hardware_toggles:
+                cb.set_sensitive(teams_ok and btn.get_active() and cam_cb.get_active())
+        def _on_teams_camera(btn):
+            self._set_flag("_teams_redir_camera", btn.get_active())
+            for cb in hardware_toggles:
+                cb.set_sensitive(teams_ok and beta_cb.get_active() and btn.get_active())
         beta_cb.connect("toggled", _on_teams_beta)
-        cam_cb.connect("toggled",
-                       lambda btn: self._set_flag("_teams_redir_camera", btn.get_active()))
+        cam_cb.connect("toggled", _on_teams_camera)
         pbox.append(beta_cb); pbox.append(cam_cb)
+        for cb in hardware_toggles:
+            pbox.append(cb)
         teams_note = create(Gtk.Label, xalign=0, wrap=True, label=tr(
             "Optimized calls carry audio only unless camera and video is on, "
             "because Teams then takes its camera from here. Other apps keep "
@@ -819,8 +847,9 @@ class AvdApp(Gtk.Application):
         cbox.add_css_class("connect-card")
         self._connect_spinner = Gtk.Spinner(); self._connect_spinner.set_size_request(42, 42)
         self._connect_label = create(Gtk.Label, label=tr("Connecting…")); self._connect_label.add_css_class("connect-label")
-        csub = create(Gtk.Label, label=tr("Securing your session")); csub.add_css_class("connect-sub")
-        cbox.append(self._connect_spinner); cbox.append(self._connect_label); cbox.append(csub)
+        self._connect_detail = create(Gtk.Label, label=tr("Securing your session"))
+        self._connect_detail.add_css_class("connect-sub")
+        cbox.append(self._connect_spinner); cbox.append(self._connect_label); cbox.append(self._connect_detail)
         cbox.set_visible(False)
         cancel_connect = Gtk.Button.new_from_icon_name("window-close-symbolic")
         bind(cancel_connect, 'tooltip_text', tr("Cancel pending connections"))
@@ -972,11 +1001,23 @@ class AvdApp(Gtk.Application):
                 n = len(visible)
                 bind(self._connect_label, 'text',
                     tr("Connecting to {resource}…").format(resource=title) if n == 1 else tr("Connecting… ({count})").format(count=n))
+                if on and key in visible:
+                    bind(self._connect_detail, 'text', tr("Securing your session"))
                 self._connect_spinner.start()
                 self._connect_overlay.set_visible(True)
             else:
                 self._connect_overlay.set_visible(False)
                 self._connect_spinner.stop()
+            return False
+        GLib.idle_add(apply)
+
+    def _set_connecting_detail(self, res_id, text, session, attempt=None):
+        def apply():
+            if session.removed or (attempt is not None and not attempt.active()):
+                return False
+            if (session.id, res_id) not in self._connecting or not self._visible(session):
+                return False
+            bind(self._connect_detail, 'text', text)
             return False
         GLib.idle_add(apply)
 
@@ -2133,13 +2174,9 @@ class AvdApp(Gtk.Application):
         child._security_decision = security
         nla = security.mode == "nla"
         env = dict(os.environ)
-        # sdl-freerdp (SDL3) and FreeRDP's own AAD webview are unstable on native
-        # Wayland (#2: "Error 71 dispatching to Wayland display"). Force X11 /
-        # XWayland for the child, which is stable — and drop WAYLAND_DISPLAY so
-        # nothing in the subprocess re-selects Wayland.
-        env["GDK_BACKEND"] = "x11"
-        env["SDL_VIDEODRIVER"] = "x11"
-        env.pop("WAYLAND_DISPLAY", None)
+        apply_display_backend_env(
+            env, display.session_is_wayland(),
+            self._settings.get("_default", {}).get("display_backend", "wayland"))
         # FreeRDP no longer has its own webview (we resolve AAD in-process), but
         # keep this set for the child in case any bundled component initializes
         # WebKitGTK — the DMABUF/GBM path blanks on some GPUs. Harmless otherwise.
@@ -2161,15 +2198,10 @@ class AvdApp(Gtk.Application):
         if teams_redir:
             # Never write transcripts: they hold TURN creds / ICE passwords.
             env["TEAMS_REDIR_TRANSCRIPTS"] = "off"
-            if self._settings.get("_teams_redir_camera"):
-                # Experimental video: hold a closed video window a little longer
-                # to smooth Teams' frequent open/close churn. VAAPI stays off
-                # (the Intel HW encoder crashes the client).
-                env.setdefault("TEAMS_REDIR_VIDEO_KEEP_MS", "8000")
-            else:
-                # Audio-optimized only (stable): no camera encode, no separate
-                # video windows, no renegotiation churn, far lower power draw.
-                env["TEAMS_REDIR_VIDEO"] = "off"
+            apply_teams_video_env(
+                env, bool(self._settings.get("_teams_redir_camera")),
+                bool(self._settings.get("_teams_redir_hw_encode")),
+                bool(self._settings.get("_teams_redir_hw_decode")))
         safe = _re.sub(r"[^A-Za-z0-9]+", "_", res["title"])[:40]
         logpath = session_log_path(
             session.client.output_dir,
@@ -2184,7 +2216,8 @@ class AvdApp(Gtk.Application):
             # `ps` for this user; it is the user's own short-lived token on their
             # own machine, and never printed to our logs.
             gw = gw + ",bearer:" + session.token
-        argv = [config.SDL, path, f"/gateway:{gw}",
+        # The launcher owns connection progress; keep SDL's interactive prompts.
+        argv = [config.SDL, path, "-sdl-connection-dialog", f"/gateway:{gw}",
                 "/sec:nla" if nla else "/sec:aad"]
         # Sovereign clouds point FreeRDP's connection-time AAD at their own Entra
         # via /azure; scheme_conn additionally swaps the redirect to ms-appx-web
@@ -2238,7 +2271,7 @@ class AvdApp(Gtk.Application):
                  # session (which would otherwise force a reconnect + token re-mint)
                  "/prevent-session-lock:120"]
         if teams_redir:
-            argv.append("/dvc:teams-redir")
+            argv += ["/dvc:teams-redir", "+geometry"]
         mm = os.environ.get("AVD_MULTIMON", "").strip().lower()
         forced_multimon = mm in ("1", "on", "true", "yes")
         # Read the live display layout now, at connect time — not the monitor count
@@ -2324,12 +2357,22 @@ class AvdApp(Gtk.Application):
                 self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
                 return
             master, slave = pty.openpty()
+            provider = transport = None
             try:
+                pass_fds = ()
+                env.pop("FREERDP_AAD_TOKEN_FD", None)
+                if not nla and not session.local:
+                    import socket
+                    provider, transport = socket.socketpair()
+                    env["FREERDP_AAD_TOKEN_FD"] = str(transport.fileno())
+                    pass_fds = (transport.fileno(),)
                 proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True,
-                                        close_fds=True)
+                                        close_fds=True, pass_fds=pass_fds)
                 attempt.attach(proc)
             except Exception as error:
+                if provider is not None:
+                    provider.close()
                 os.close(master)
                 if not attempt.active():
                     return
@@ -2340,7 +2383,15 @@ class AvdApp(Gtk.Application):
                 self._error(tr("Could not launch FreeRDP: {error}").format(error=error))
                 return
             finally:
+                if transport is not None:
+                    transport.close()
                 os.close(slave)
+        if provider is not None:
+            threading.Thread(
+                target=serve_session_tokens,
+                args=(provider, session,
+                      lambda: not session.removed and attempt.active() and proc.poll() is None),
+                daemon=True).start()
         def publish():
             child._workspace_placement = backend.create_placement(proc, workspace_title) if workspace_title else None
             child._proc = proc
@@ -2416,7 +2467,11 @@ class AvdApp(Gtk.Application):
         child._launching = False
         self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)  # ensure overlay clears
         self._set_tile_state(res["id"], "state-ended", session, attempt=attempt)
-        self._set_status(tr("{resource} session ended").format(resource=res['title']), session, attempt=attempt)
+        text = (tr("Could not connect to {resource}: {error}").format(
+                    resource=res['title'], error=state["error"])
+                if not state["connected"] and state.get("error")
+                else tr("{resource} session ended").format(resource=res['title']))
+        self._set_status(text, session, attempt=attempt)
         GLib.timeout_add_seconds(
             6, lambda: (self._set_tile_state(res["id"], None, session, attempt=attempt), False)[1])
 
@@ -2425,6 +2480,22 @@ class AvdApp(Gtk.Application):
         attempt = state.get("attempt", getattr(child, "_attempt", None))
         if attempt is not None and not attempt.active():
             return
+        if not state["connected"]:
+            error = _re.search(r"\bERRCONNECT_[A-Z0-9_]+\b", line)
+            if error:
+                state["error"] = error[0]
+            if "[com.freerdp.client.SDL]" in line:
+                detail = None
+                retry = _re.search(
+                    r"\[(?:arm-transport|connection)\] retry (\d+)/(\d+), "
+                    r"delaying \d+ ms before next attempt", line)
+                if "[arm-transport] Starting your VM." in line:
+                    detail = tr("Starting your virtual machine…")
+                elif retry:
+                    detail = tr("Retrying connection ({current}/{total})…").format(
+                        current=retry[1], total=retry[2])
+                if detail:
+                    self._set_connecting_detail(res["id"], detail, session, attempt)
         if not state["connected"] and "Logon Info" in line:
             state["connected"] = True
             decision = getattr(child, "_security_decision", None)
@@ -2988,6 +3059,7 @@ class AvdApp(Gtk.Application):
         # Language is an app-wide preference, shown only in the Default settings
         # dialog (res is None). It applies immediately and is persisted on change
         # rather than waiting for Save, matching how it behaved in the menu.
+        backend_dd = None
         if res is None:
             language_keys = [key for key, label in LANGUAGES]
             language_dd = create(Gtk.DropDown, model=strings([tr(label) for key, label in LANGUAGES]))
@@ -3037,6 +3109,12 @@ class AvdApp(Gtk.Application):
                                "to it — you'll sign in again there.").format(
                     cloud=tr(storage.CLOUD_LABELS[dropdown.get_selected()])), timeout=14)
             cloud_dd.connect("notify::selected", change_cloud)
+
+            if display.session_is_wayland():
+                backend_dd = create(Gtk.DropDown,
+                    model=strings([tr("Wayland"), tr("XWayland")]))
+                backend_dd.set_selected(1 if cur.get("display_backend") == "x11" else 0)
+                box.append(self._form_row(tr("Display backend"), backend_dd))
 
         scale_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.SCALE_LABELS]))
         sv = cur.get("scale", "auto")
@@ -3305,12 +3383,16 @@ class AvdApp(Gtk.Application):
                     entry["user_agent"] = storage.UA_PRESETS[ua_sel]
             if remoteapp_dd is not None:   # RemoteApp resources only
                 entry["remoteapp"] = storage.REMOTEAPP_VALUES[remoteapp_dd.get_selected()]
+            if res is None:
+                entry["display_backend"] = (("wayland", "x11")[backend_dd.get_selected()]
+                    if backend_dd is not None else cur.get("display_backend", "wayland"))
             # drop an all-default entry so the file stays tidy
             if entry["scale"] == "auto" and entry["multimon"] == "auto" \
                     and entry["cert"] == "auto" and entry["sec"] == "auto" and entry["hotkeys"] == "auto" \
                     and entry["new_workspace"] == ("auto" if res else "off") \
                     and entry.get("user_agent", "auto") == "auto" \
                     and entry.get("remoteapp", "auto") == "auto" \
+                    and entry.get("display_backend", "wayland") == "wayland" \
                     and entry["share"] == ("auto" if res else "off") \
                     and not entry["share_path"] \
                     and not entry["extra_args"]:
