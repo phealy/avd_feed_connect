@@ -8,14 +8,38 @@ from avd_feed_connect.auth import browser
 def test_edge_detection_and_choices_use_requested_order(monkeypatch):
     installed = {
         "microsoft-edge-stable": "/bin/stable",
+        "microsoft-edge-beta": "/bin/beta",
         "microsoft-edge-canary": "/bin/canary",
         "microsoft-edge-dev": "/bin/dev",
     }
     monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
     found = browser.discover_edge_variants(which=installed.get)
-    assert list(found) == ["edge-stable", "edge-canary", "edge-dev"]
+    assert list(found) == [
+        "edge-stable", "edge-beta", "edge-canary", "edge-dev"]
     assert [choice.key for choice in browser.browser_choices(found)] == [
-        "edge-stable", "edge-canary", "edge-dev", "webkit", "system"]
+        "edge-stable", "edge-beta", "edge-canary", "edge-dev",
+        "webkit", "system"]
+
+
+def test_generic_edge_alias_is_stable_unless_it_resolves_to_preview(
+        monkeypatch):
+    monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
+    installed = {
+        "microsoft-edge-beta": "/usr/bin/microsoft-edge-beta",
+        "microsoft-edge": "/usr/bin/microsoft-edge",
+    }
+    targets = {
+        "/usr/bin/microsoft-edge-beta": "/opt/microsoft/msedge-beta",
+        "/usr/bin/microsoft-edge": "/opt/microsoft/msedge-beta",
+    }
+    found = browser.discover_edge_variants(
+        which=installed.get, realpath=targets.get)
+    assert list(found) == ["edge-beta"]
+
+    found = browser.discover_edge_variants(
+        which={"microsoft-edge": "/usr/bin/microsoft-edge"}.get,
+        realpath=lambda path: "/opt/microsoft/msedge")
+    assert found == {"edge-stable": "/usr/bin/microsoft-edge"}
 
 
 def test_browser_preference_migration_defaults_and_unavailable_fallback():
