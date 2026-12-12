@@ -1,12 +1,16 @@
 """Discovery and lifecycle management for external sign-in browsers."""
 
 from dataclasses import dataclass
+import json
 import os
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import uuid
+
+from .. import config
 
 
 WEBKIT_BROWSER = "webkit"
@@ -33,6 +37,19 @@ EDGE_VARIANTS = (
 class BrowserChoice:
     key: str
     label: str
+
+
+@dataclass(frozen=True)
+class FlatpakEdge:
+    executable: str
+    ref: str
+    installation: str
+
+    def command(self):
+        installation = (
+            f"--{self.installation}" if self.installation in ("user", "system")
+            else f"--installation={self.installation}")
+        return [self.executable, "run", installation, self.ref]
 
 
 def _flatpak_host_prefix():
@@ -90,6 +107,30 @@ def discover_edge_variants(run=subprocess.run, which=shutil.which,
         if generic and canonical(generic) not in previews:
             found["edge-stable"] = generic
 
+    flatpak = find("flatpak")
+    if flatpak:
+        try:
+            result = run(
+                host + [flatpak, "list", "--app",
+                        "--columns=application,branch,arch,installation"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                text=True, timeout=2, check=False)
+            rows = sorted(
+                (line.split("\t") for line in result.stdout.splitlines()),
+                key=lambda row: row[-1] != "user")
+            for row in rows if result.returncode == 0 else ():
+                if len(row) != 4:
+                    continue
+                app, branch, arch, installation = row
+                if app != "com.microsoft.Edge" or branch not in (
+                        "stable", "beta", "dev"):
+                    continue
+                found.setdefault(
+                    f"edge-{branch}", FlatpakEdge(
+                        flatpak, f"app/{app}/{arch}/{branch}", installation))
+        except (OSError, subprocess.SubprocessError):
+            pass
+
     return {
         variant.key: found[variant.key]
         for variant in EDGE_VARIANTS if variant.key in found
@@ -145,18 +186,71 @@ class BrowserLaunchError(RuntimeError):
 _BROWSER_ENV_KEYS = (
     "DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "HOME", "LANG", "LC_ALL",
     "LOGNAME", "USER", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR",
-    "XDG_SESSION_TYPE",
+    "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP", "KDE_FULL_SESSION",
+    "KDE_SESSION_VERSION",
 )
+
+
+def _host_session_env(run=subprocess.run):
+    result = run(
+        _flatpak_host_prefix() + [
+            "sh", "-c",
+            'printf "%s\\0%s\\0" "$DBUS_SESSION_BUS_ADDRESS" "$XAUTHORITY"'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        text=True, timeout=2, check=False)
+    values = result.stdout.split("\0")
+    if result.returncode != 0 or len(values) != 3 or values[-1]:
+        raise BrowserLaunchError("host session environment unavailable")
+    return dict(zip(("DBUS_SESSION_BUS_ADDRESS", "XAUTHORITY"), values[:2]))
 
 
 def _browser_env():
     env = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
     env.update({key: os.environ[key] for key in _BROWSER_ENV_KEYS
                 if os.environ.get(key)})
+    if _flatpak_host_prefix():
+        for key, value in _host_session_env().items():
+            env.pop(key, None)
+            if value:
+                env[key] = value
+        # Sandbox XDG paths hide the host's exported Flatpak scheme handlers.
+        env["XDG_DATA_DIRS"] = os.pathsep.join((
+            os.path.expanduser("~/.local/share/flatpak/exports/share"),
+            "/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share"))
+    else:
+        for key in ("XDG_DATA_DIRS", "XDG_DATA_HOME", "XDG_CONFIG_HOME"):
+            if os.environ.get(key):
+                env[key] = os.environ[key]
     return env
 
 
-def _profile_lock_active(profile, run=subprocess.run):
+def _prepare_profile(profile):
+    directory = os.path.join(profile, "Default")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, "Preferences")
+    try:
+        with open(path, encoding="utf-8") as source:
+            preferences = json.load(source)
+    except FileNotFoundError:
+        preferences = {}
+    allowed = preferences.setdefault("protocol_handler", {}).setdefault(
+        "allowed_origin_protocol_pairs", {})
+    # Equivalent to remembering Allow for this callback, not all external apps.
+    origin = f"https://{config.AAD_LOGIN_HOST}"
+    allowed.setdefault(origin, {})["ms-appx-web"] = True
+    with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, delete=False) as target:
+        temporary = target.name
+        try:
+            json.dump(preferences, target)
+            target.close()
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+
+def _profile_lock_active(profile, run=subprocess.run, flatpak=None):
     lock = os.path.join(profile, "SingletonLock")
     if not os.path.lexists(lock):
         return False
@@ -165,6 +259,35 @@ def _profile_lock_active(profile, run=subprocess.run):
     except (OSError, ValueError, IndexError):
         return True
     host = _flatpak_host_prefix()
+    if flatpak is not None:
+        # Chromium's lock PID and socket live inside the browser's PID/tmp
+        # namespaces. A host kill(0) could instead match an unrelated process.
+        try:
+            socket = os.readlink(os.path.join(profile, "SingletonSocket"))
+            result = run(
+                host + [flatpak.executable, "ps",
+                        "--columns=instance,application"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                env=_browser_env(), text=True, timeout=2, check=False)
+            if result.returncode != 0:
+                return True
+            for row in result.stdout.splitlines():
+                fields = row.split("\t")
+                if len(fields) != 2 or fields[1] != flatpak.ref.split("/")[1]:
+                    continue
+                for probe in (["test", "-S", socket], ["kill", "-0", str(pid)]):
+                    checked = run(
+                        host + [flatpak.executable, "enter", fields[0]] + probe,
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, env=_browser_env(),
+                        timeout=2, check=False)
+                    if checked.returncode != 0:
+                        break
+                else:
+                    return True
+            return False
+        except (OSError, subprocess.SubprocessError):
+            return True
     if host:
         try:
             return run(
@@ -246,11 +369,18 @@ class EdgeBrowserManager:
             prefix.extend(["--watch-bus", "--clear-env"])
             for name, value in _browser_env().items():
                 prefix.append(f"--env={name}={value}")
-        return prefix + [
-            self.discovered[key],
+        executable = self.discovered[key]
+        if isinstance(executable, FlatpakEdge):
+            command = executable.command()
+            command[-1:-1] = [
+                "--die-with-parent", f"--filesystem={profile}"]
+        else:
+            command = [executable]
+        return prefix + command + [
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-mode",
+            "--window-size=520,640",
             f"--user-data-dir={profile}",
             f"--app={url}",
         ]
@@ -263,8 +393,15 @@ class EdgeBrowserManager:
             has_owned_process = any(
                 process.poll() is None for process in instance["processes"])
         profile = self._profile(key)
-        if not has_owned_process and _profile_lock_active(profile):
-            raise BrowserProfileInUse(key)
+        if not has_owned_process:
+            executable = self.discovered[key]
+            active = (
+                _profile_lock_active(profile, flatpak=executable)
+                if isinstance(executable, FlatpakEdge)
+                else _profile_lock_active(profile))
+            if active:
+                raise BrowserProfileInUse(key)
+            _prepare_profile(profile)
         process = self._popen(
             self._command(key, url, profile),
             stdin=subprocess.DEVNULL,

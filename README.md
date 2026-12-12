@@ -330,6 +330,12 @@ first (stable, beta, then dev), followed by the embedded WebKitGTK window and
 the system browser. Edge opens the authorization page in app mode with a
 dedicated persistent profile stored beside the app settings, so its passkeys and
 sign-in state can be reused without sharing or closing your normal Edge windows.
+Both native packages and Flatpak installations are detected; native packages
+take precedence for the same channel, then user Flatpaks before system Flatpaks.
+Flatpak Edge receives access only to its dedicated sign-in profile. The window
+starts at 520x640 (subject to Edge's minimum size), like the embedded webview.
+The profile remembers permission to open `ms-appx-web` callbacks only from the
+selected Microsoft sign-in authority, without allowing arbitrary sites or apps.
 The app owns that app-mode process and closes it when authentication finishes or
 is cancelled. If a previously selected Edge variant is no longer installed, the
 app says so and uses the first available choice until you select a replacement.
