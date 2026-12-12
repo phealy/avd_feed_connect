@@ -255,7 +255,7 @@ override it, the easiest way is right inside the app.
   remembered per resource, so a RemoteApp and a full Desktop can differ.
 - **Defaults for everything:** the **Settings (gear) menu → Default settings…** sets the
   fallback used by any workspace left on "Automatic", plus the account-wide
-  **Sign-in browser** identity.
+  **Sign-in browser** and embedded **Sign in user-agent** identity.
 
 Precedence is: a workspace's own setting → your Default settings → automatic
 detection. (Environment variables, below, override even these — for scripting.)
@@ -325,13 +325,22 @@ shortcuts → Disabled** to pass every key through. The choice is written to
 FreeRDP's own `~/.config/freerdp/sdl-freerdp.json` (`SDL_KeyModMask`) on each
 connect; **Automatic** leaves that file untouched.
 
-**Sign-in browser (if your organization blocks Linux at sign-in).** Some
+**Sign-in browser.** Default settings lists installed Microsoft Edge variants
+first (stable, canary, then dev), followed by the embedded WebKitGTK window and
+the system browser. Edge opens the authorization page in app mode with a
+dedicated persistent profile stored beside the app settings, so its passkeys and
+sign-in state can be reused without sharing or closing your normal Edge windows.
+The app owns that app-mode process and closes it when authentication finishes or
+is cancelled. If a previously selected Edge variant is no longer installed, the
+app says so and uses the first available choice until you select a replacement.
+
+**Sign in user-agent (if your organization blocks Linux at sign-in).** Some
 tenants have a Conditional Access policy that only lets you sign in from a
 **Windows device** or **Microsoft Edge**, and it decides that from the browser
 identity (User-Agent) the sign-in sends. The built-in sign-in window is Linux
 WebKit, so such a tenant blocks it — the same wall you hit in a web browser
 until you install a "User-Agent switcher" extension. This setting is that
-switch, built in: in **⋯ menu → Default settings…** set **Sign-in browser** to
+switch, built in: select the embedded WebKitGTK browser, then set **Sign in user-agent** to
 **Microsoft Edge on Windows** (or **Google Chrome on Windows**) and every
 sign-in window presents that identity instead, which is enough to satisfy those
 policies. **Custom…** lets you paste any User-Agent string verbatim.
@@ -400,16 +409,16 @@ built-in sign-in window is Linux WebKit, which has no PKCS#11 bridge and so
 certificate-based auth (CBA) fails before the card is ever read. Sign in through
 your **real browser** instead, which already talks to the reader: on the sign-in
 screen click **Sign in with a browser instead** (under the main button). The app
-opens your system browser, you authenticate with the card there, and it captures
-the result on a local redirect; this also covers the connection-time sign-in, so
-a CAC/PIV sign-in works end to end.
+opens the system browser; alternatively select an Edge app-mode browser in
+Default settings and use the main sign-in button. You authenticate with the card
+there, and the app captures the result on a local redirect; this also covers the
+connection-time sign-in, so a CAC/PIV sign-in works end to end.
 
-The choice is **sticky and account-wide** — once on, every sign-in and re-auth
-uses the browser, because a tenant that needs a card needs it every time. To turn
-it back off (say, on a commercial account that doesn't need it), **⋯ menu →
-Default settings…** and uncheck **Use the system browser to sign in**; sign-in
-then returns to the built-in window. `AVD_BROWSER_SIGNIN=1`/`0` forces it on or
-off for scripting.
+The choice is **sticky and account-wide** — every sign-in and re-auth uses the
+selected browser. To return to the built-in window, choose **WebKitGTK 6.0
+(embedded window)** under **⋯ menu → Default settings… → Sign-in browser**.
+`AVD_BROWSER_SIGNIN=1`/`0` still forces the system browser or embedded window
+for scripting.
 
 How the browser hands the result back depends on the cloud. On **commercial**
 it uses a loopback redirect (`http://localhost:…`) and the browser lands on a
@@ -519,7 +528,7 @@ Both methods write the same setting.
 | `AVD_SDL_FREERDP` | Path to the `sdl-freerdp` binary (defaults to the bundled one). |
 | `AVD_TRAY` | `0`/`off` disables the tray icon (closing the window then always quits). |
 | `AVD_CLOUD` | Target a Microsoft sovereign cloud: `usgov` (Azure Government), `china` (21Vianet), or `commercial` (default). Switches the feed, sign-in, and token endpoints for the whole app as one set. |
-| `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
+| `AVD_BROWSER_SIGNIN` | Force the **System browser** (`1`/`on`) or embedded **WebKitGTK** (`0`/`off`), overriding the saved **Sign-in browser** selector. Needed for smart card / certificate (CBA) tenants. |
 | `AVD_SCHEME_SIGNIN` | On **sovereign clouds** both the *feed* and the *connection-time* sign-in already capture via the broker-redirect OS handler with no copy/paste; this flag is not needed there. `1`/`on` forces that same no-paste capture on **commercial** (both legs) — useful if a firewall blocks the loopback port, or to test the chain. For the connection leg the app hands FreeRDP the token it already holds (skipping the gateway prompt) and auto-catches the session-host redirect. |
 
 On Wayland sessions, connections use native Wayland by default. **Display
