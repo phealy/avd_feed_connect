@@ -1,9 +1,36 @@
 """build_argv: the sdl-freerdp command line for a CLI connection."""
 
 from avd_feed_connect.rdp import build_argv, set_rdp_multimon
-from avd_feed_connect.rdp.launcher import build_display_args
+from avd_feed_connect.rdp.launcher import (
+    apply_display_backend_env, apply_teams_video_env, build_display_args)
 from avd_feed_connect.rdp.resources import (
     set_rdp_dynamic_resolution, rdp_is_remoteapp, set_rdp_desktop_mode)
+
+
+def test_teams_hardware_video_is_explicit_and_video_only():
+    for camera in (False, True):
+        for encode, decode in ((False, False), (False, True), (True, False), (True, True)):
+            env = {key: "1" for key in ("TEAMS_REDIR_VAAPI", "TEAMS_REDIR_HW_VIDEO",
+                                       "TEAMS_REDIR_HW_ENCODE", "TEAMS_REDIR_HW_DECODE")}
+            apply_teams_video_env(env, camera, encode, decode)
+            assert env["TEAMS_REDIR_HW_ENCODE"] == str(int(camera and encode))
+            assert env["TEAMS_REDIR_HW_DECODE"] == str(int(camera and decode))
+            assert env["TEAMS_REDIR_VAAPI"] == "0"
+            assert env["TEAMS_REDIR_HW_VIDEO"] == "0"
+            if camera:
+                assert env["TEAMS_REDIR_VIDEO_KEEP_MS"] == "8000"
+            else:
+                assert env["TEAMS_REDIR_VIDEO"] == "off"
+
+
+def test_display_backend_selection_overrides_inherited_backend_and_ignores_x11_preference_on_x11():
+    for wayland, choice, expected in (
+            (True, "wayland", "wayland"), (True, "x11", "x11"),
+            (True, "invalid", "wayland"), (False, "wayland", "x11"),
+            (False, "x11", "x11")):
+        env = {"SDL_VIDEODRIVER": "inherited", "GDK_BACKEND": "inherited"}
+        apply_display_backend_env(env, wayland, choice)
+        assert env == {"SDL_VIDEODRIVER": expected, "GDK_BACKEND": expected}
 
 
 def test_dynamic_display_settings_in_freerdp(tmp_path):

@@ -73,7 +73,21 @@ A combined view of all accounts is deferred to a later release.
 
 ## Silent connection sign-in
 
-FreeRDP's `/sec:aad` needs an Entra token at connect time. Rather than let
+FreeRDP's `/sec:aad` needs a fresh, proof-of-possession session-host token at
+connect time, separate from the workspace/gateway access token. The bundled
+client first requests it from the launcher over a private inherited socket.
+The launcher uses the selected account's cached refresh token and FreeRDP's
+current connection key, preserving rotated refresh tokens in the existing
+keyring-backed store. Session-host access tokens are not cached on disk,
+placed on the command line, or written to the session log.
+
+If silent acquisition is unavailable or Entra requires interaction (such as
+MFA, consent, or sign-in frequency), the normal browser flow remains available.
+This also applies when system-browser/scheme sign-in is enabled: those options
+choose the interactive fallback, not whether silent acquisition is attempted.
+Older/unmodified FreeRDP clients retain their existing browser behavior.
+
+For the embedded-browser fallback, rather than let
 FreeRDP open its **own** second browser window for that, this app builds
 FreeRDP without a webview and drives it over a pseudo-terminal: it intercepts
 FreeRDP's `Browse to:` prompt, resolves the URL in a hidden WebKit view that

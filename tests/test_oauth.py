@@ -2,6 +2,9 @@
 
 import base64
 import json
+import urllib.parse
+
+import pytest
 
 from avd_feed_connect import http
 from avd_feed_connect.auth.oauth import OAuthClient, _b64url
@@ -74,3 +77,47 @@ def test_refresh_failure_records_reason(monkeypatch):
     assert c._refresh("dead-rt") is None
     assert "invalid_grant" in c.last_refresh_error
     assert "AADSTS70043" in c.last_refresh_error
+
+
+SESSION_SCOPE = "ms-device-service://termsrv.wvd.microsoft.com/name/test-host/user_impersonation"
+SESSION_KEY = _b64url(json.dumps({"kid": "A" * 43}).encode())
+
+
+def test_session_token_uses_current_scope_and_pop_key_without_interactive_auth(monkeypatch):
+    calls = []
+    def post(url, data):
+        calls.append((url, data))
+        return 200, {"access_token": "HOST", "refresh_token": "rotated"}
+    monkeypatch.setattr(http, "post", post)
+    client = OAuthClient(_FakeStore())
+    result = client.refresh_session_token(
+        "cached", urllib.parse.quote(SESSION_SCOPE, safe=""), SESSION_KEY)
+    assert result == {"access_token": "HOST", "refresh_token": "rotated"}
+    assert calls[0][1]["grant_type"] == "refresh_token"
+    assert calls[0][1]["refresh_token"] == "cached"
+    assert calls[0][1]["scope"] == SESSION_SCOPE + " offline_access openid profile"
+    assert calls[0][1]["req_cnf"] == SESSION_KEY
+
+
+@pytest.mark.parametrize("scope,key", [
+    ("https://attacker.example/.default", SESSION_KEY),
+    (SESSION_SCOPE + " https://graph.microsoft.com/.default", SESSION_KEY),
+    (SESSION_SCOPE, "invalid"),
+    (SESSION_SCOPE, _b64url(json.dumps({"kid": "A" * 43, "other": "key"}).encode())),
+])
+def test_session_token_rejects_non_rdp_scopes_and_invalid_keys(monkeypatch, scope, key):
+    monkeypatch.setattr(http, "post", lambda *args: pytest.fail("Unexpected token request"))
+    with pytest.raises(ValueError):
+        OAuthClient(_FakeStore()).refresh_session_token("cached", scope, key)
+
+
+@pytest.mark.parametrize("status,response", [
+    (400, {"error": "interaction_required", "error_description": "MFA required"}),
+    (400, {"error": "invalid_grant"}),
+    (200, {"access_token": ""}),
+    (200, {"access_token": 123}),
+])
+def test_session_token_unavailable_returns_control_for_browser_fallback(monkeypatch, status, response):
+    monkeypatch.setattr(http, "post", lambda *args: (status, response))
+    assert OAuthClient(_FakeStore()).refresh_session_token(
+        "cached", SESSION_SCOPE, SESSION_KEY) is None

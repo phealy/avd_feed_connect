@@ -73,3 +73,67 @@ def test_display_name_prefers_alias_then_email_domain_not_workspace(tmp_path, mo
     owner.profile.pop('alias')
     owner.resources = [{'tenant': 'First'}, {'tenant': 'Second'}]
     assert owner.display_name == 'example.com'
+
+
+def test_session_host_refresh_rotates_credentials_without_replacing_feed_token(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    owner.token, owner.deadline = "feed-token", 123
+    owner.client.save_refresh_token("old")
+    seen = []
+    def refresh(rt, scope, key):
+        seen.append((rt, scope, key))
+        return {"access_token": "host-token", "refresh_token": "new"}
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", refresh)
+    assert owner.acquire_session_token("scope", "key", lambda: True) == "host-token"
+    assert seen == [("old", "scope", "key")]
+    assert owner.client.load_token_record()["refresh_token"] == "new"
+    assert (owner.token, owner.deadline) == ("feed-token", 123)
+
+
+def test_session_host_refresh_cannot_resurrect_signed_out_account(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    started, finish = threading.Event(), threading.Event()
+    def refresh(*args):
+        started.set()
+        assert finish.wait(3)
+        return {"access_token": "host", "refresh_token": "late"}
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", refresh)
+    result = []
+    worker = threading.Thread(target=lambda: result.append(
+        owner.acquire_session_token("scope", "key", lambda: True)))
+    worker.start()
+    assert started.wait(3)
+    owner.close()
+    finish.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    assert result == [None]
+    assert owner.client.load_token_record() is None
+
+
+def test_cancelled_session_auth_does_not_deliver_token_or_lose_rotation(tmp_path, monkeypatch):
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    active = [True]
+    def refresh(*args):
+        active[0] = False
+        return {"access_token": "host", "refresh_token": "new"}
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", refresh)
+    assert owner.acquire_session_token("scope", "key", lambda: active[0]) is None
+    assert owner.client.load_token_record()["refresh_token"] == "new"
+
+
+def test_session_host_refresh_rejects_a_different_account(tmp_path, monkeypatch):
+    import base64
+    import json
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"tid": "other", "oid": "other"}).encode()).decode()
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", lambda *args: {
+        "access_token": "wrong", "refresh_token": "wrong",
+        "id_token": "x." + payload + ".x",
+    })
+    assert owner.acquire_session_token("scope", "key", lambda: True) is None
+    assert owner.client.load_token_record()["refresh_token"] == "old"
