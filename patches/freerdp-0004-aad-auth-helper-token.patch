@@ -1,0 +1,608 @@
+From a5a5ea9f101359b3c0c95c384887353532f688c3 Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 13:46:40 -0600
+Subject: [PATCH] Extend AAD auth-helper for silent session-host tokens
+
+Negotiate optional acquire_token support through the existing helper protocol, retain navigation fallback and cancellation, and use client startup signal initialization.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ client/common/aad-helper-protocol.md         |  39 ++++-
+ client/common/aad_helper.c                   | 134 ++++++++++++++-
+ client/common/client.c                       |   2 +
+ client/common/test/CMakeLists.txt            |  11 ++
+ client/common/test/TestClientAadAuthHelper.c | 166 +++++++++++++++++++
+ client/common/test/aad_token_helper.py       |  85 ++++++++++
+ 6 files changed, 433 insertions(+), 4 deletions(-)
+ create mode 100644 client/common/test/TestClientAadAuthHelper.c
+ create mode 100755 client/common/test/aad_token_helper.py
+
+diff --git a/client/common/aad-helper-protocol.md b/client/common/aad-helper-protocol.md
+index 6b4cd66c3..d8f3ad944 100644
+--- a/client/common/aad-helper-protocol.md
++++ b/client/common/aad-helper-protocol.md
+@@ -23,10 +23,12 @@ exist today:
+   than fails) if the helper doesn't answer the initial `hello` handshake at all, since that means
+   the environment can't run Qt WebEngine rather than that the helper is broken.
+ 
+-A helper has no OAuth-specific knowledge. It is handed a URL to display in a browser widget and a
+-`redirect_uri` prefix to watch for, and it reports back whatever URI the browser eventually
++A browser-only helper has no OAuth-specific knowledge. It is handed a URL to display in a browser
++widget and a `redirect_uri` prefix to watch for, and it reports back whatever URI the browser eventually
+ navigated to (or an error). All OAuth semantics — building the authorize URL, extracting the code,
+ exchanging it for a token — stay client-side in `client/common/client.c`.
++Optionally, a helper can advertise `acquire_token` to obtain a session-host token directly
++instead of navigating. Browser-only helpers need no changes.
+ 
+ ## Transport
+ 
+@@ -73,6 +75,39 @@ Response:
+ `protocol_version`/`helper` fields are informational only today (not version-checked). `helper`
+ identifies the implementation, e.g. `freerdp-qt-aad-helper/1.0` for the Qt-based one.
+ 
++### `acquire_token` (optional)
++
++A helper opts in by adding `"capabilities":{"acquire_token":true}` to its `hello` result.
++Absent, false, or non-boolean capability values preserve the existing browser-only behavior.
++No protocol-version change or public C API addition is required.
++
++For session-host AAD authentication, FreeRDP then sends:
++
++```json
++{"jsonrpc":"2.0","id":2,"method":"acquire_token",
++ "params":{"scope":"<encoded session-host scope>","req_cnf":"<encoded key confirmation>",
++           "timeout_ms":120000}}
++```
++
++The scope and key confirmation are opaque strings and must be used unchanged. A successful
++response must echo both and contain a nonempty access token:
++
++```json
++{"jsonrpc":"2.0","id":2,"result":{"scope":"<same scope>","req_cnf":"<same key confirmation>",
++                              "access_token":"<token>"}}
++```
++
++This request is only for session-host tokens, not gateway tokens. Account selection and
++credential storage belong to the helper's authentication backend. Do not send refresh
++credentials, access tokens, or authorization codes through argv, environment variables,
++stdio, or `log` notifications.
++
++An unavailable credential is returned as a JSON-RPC error; FreeRDP then tries the existing
++`navigate` flow. `"error":{"code":1,"message":"user_cancelled"}` explicitly aborts authentication
++without browser or terminal fallback. A broken transport or 120-second deadline terminates
++the helper before the normal client fallback can run; stale responses cannot be reused.
++Token requests and responses are bounded to 65,536 bytes including the response newline.
++
+ ### `navigate`
+ 
+ Tells the helper to point its webview at `url` and wait until the browser navigates to a URI
+diff --git a/client/common/aad_helper.c b/client/common/aad_helper.c
+index b8b60cc4f..7f8b651a0 100644
+--- a/client/common/aad_helper.c
++++ b/client/common/aad_helper.c
+@@ -28,6 +28,7 @@
+ #include <winpr/pipe.h>
+ #include <winpr/string.h>
+ #include <winpr/synch.h>
++#include <winpr/sysinfo.h>
+ #include <winpr/thread.h>
+ #include <winpr/library.h>
+ #include <winpr/path.h>
+@@ -52,8 +53,13 @@ struct AadAuthHelper
+ 
+ 	char* exe;
+ 	char* userAgent;
++	BOOL acquireToken;
++	BOOL tokenRequest;
+ };
+ 
++#define AAD_TOKEN_MAX_MESSAGE 65536U
++#define AAD_TOKEN_TIMEOUT 120000U
++
+ WINPR_ATTR_MALLOC(free, 1)
+ static char* aad_auth_helper_detect_helper(void);
+ 
+@@ -120,6 +126,24 @@ static char* build_shutdown_request(UINT32 id)
+ 	return str;
+ }
+ 
++WINPR_ATTR_MALLOC(free, 1)
++static char* build_token_request(UINT32 id, const char* scope, const char* req_cnf)
++{
++	WINPR_JSON* obj = WINPR_JSON_CreateObject();
++	if (!obj)
++		return nullptr;
++	BOOL ok = WINPR_JSON_AddStringToObject(obj, "jsonrpc", "2.0") &&
++	          WINPR_JSON_AddIntegerToObject(obj, "id", id) &&
++	          WINPR_JSON_AddStringToObject(obj, "method", "acquire_token");
++	WINPR_JSON* params = ok ? WINPR_JSON_AddObjectToObject(obj, "params") : nullptr;
++	ok = ok && params && WINPR_JSON_AddStringToObject(params, "scope", scope) &&
++	     WINPR_JSON_AddStringToObject(params, "req_cnf", req_cnf) &&
++	     WINPR_JSON_AddIntegerToObject(params, "timeout_ms", AAD_TOKEN_TIMEOUT);
++	char* str = ok ? WINPR_JSON_PrintUnformatted(obj) : nullptr;
++	WINPR_JSON_Delete(obj);
++	return str;
++}
++
+ WINPR_ATTR_MALLOC(free, 1)
+ static char* build_exit_notification(void)
+ {
+@@ -193,6 +217,7 @@ static char* linebuf_extract(AadAuthHelper* helper)
+ 	const size_t consumed = lineLen + 1;
+ 	const size_t remaining = helper->bufLen - consumed;
+ 	memmove(helper->buf, helper->buf + consumed, remaining);
++	SecureZeroMemory(helper->buf + remaining, consumed);
+ 	helper->bufLen = remaining;
+ 	return line;
+ }
+@@ -215,6 +240,11 @@ static char* helper_read_line(AadAuthHelper* helper)
+ 			WLog_ERR(TAG, "aad-auth-helper: helper pipe closed or read error");
+ 			return nullptr;
+ 		}
++		if (helper->tokenRequest && (helper->bufLen + dwRead > AAD_TOKEN_MAX_MESSAGE))
++		{
++			SecureZeroMemory(chunk, sizeof(chunk));
++			return nullptr;
++		}
+ 
+ 		BYTE* nbuf = realloc(helper->buf, helper->bufLen + dwRead);
+ 		if (!nbuf)
+@@ -222,6 +252,7 @@ static char* helper_read_line(AadAuthHelper* helper)
+ 		helper->buf = nbuf;
+ 		memcpy(helper->buf + helper->bufLen, chunk, dwRead);
+ 		helper->bufLen += dwRead;
++		SecureZeroMemory(chunk, sizeof(chunk));
+ 
+ 		line = linebuf_extract(helper);
+ 		if (line)
+@@ -242,7 +273,7 @@ static WINPR_JSON* wait_for_response(AadAuthHelper* helper, UINT32 expectedId)
+ 			return nullptr;
+ 
+ 		WINPR_JSON* msg = WINPR_JSON_Parse(line);
+-		free(line);
++		winpr_zfree(line);
+ 		if (!msg)
+ 		{
+ 			WLog_WARN(TAG, "aad-auth-helper: ignoring malformed line from helper");
+@@ -280,6 +311,48 @@ static WINPR_JSON* wait_for_response(AadAuthHelper* helper, UINT32 expectedId)
+ 	}
+ }
+ 
++typedef struct
++{
++	AadAuthHelper* helper;
++	UINT32 id;
++	const char* request;
++	WINPR_JSON* response;
++} TokenResponse;
++
++static DWORD WINAPI exchange_token(void* arg)
++{
++	TokenResponse* response = arg;
++	if (helper_write_line(response->helper, response->request))
++		response->response = wait_for_response(response->helper, response->id);
++	return 0;
++}
++
++WINPR_ATTR_MALLOC(WINPR_JSON_Delete, 1)
++static WINPR_JSON* wait_for_token_response(AadAuthHelper* helper, UINT32 id, const char* request)
++{
++	TokenResponse response = { .helper = helper, .id = id, .request = request };
++	HANDLE thread = CreateThread(nullptr, 0, exchange_token, &response, 0, nullptr);
++	if (!thread)
++		return nullptr;
++	const UINT64 deadline = GetTickCount64() + AAD_TOKEN_TIMEOUT;
++	DWORD status = WAIT_FAILED;
++	do
++	{
++		status = WaitForSingleObject(thread, 100);
++	} while ((status == WAIT_TIMEOUT) && (GetTickCount64() < deadline) &&
++	         !freerdp_shall_disconnect_context(&helper->context->context));
++	if (status != WAIT_OBJECT_0)
++	{
++		/* Closing the writer process releases the blocking reader before its stack goes away. */
++		(void)TerminateProcess(helper->hProcess, 1);
++		(void)WaitForSingleObject(thread, INFINITE);
++		WINPR_JSON_Delete(response.response);
++		response.response = nullptr;
++	}
++	(void)CloseHandle(thread);
++	return response.response;
++}
++
+ static void updateBoolFromConfig(WINPR_JSON* obj, const char* what, BOOL* pVal)
+ {
+ 	WINPR_ASSERT(obj);
+@@ -549,6 +622,11 @@ cleanup:
+ 		{
+ 			WINPR_JSON* resp = wait_for_response(helper, id);
+ 			ok = resp && WINPR_JSON_HasObjectItem(resp, "result");
++			WINPR_JSON* result = WINPR_JSON_GetObjectItemCaseSensitive(resp, "result");
++			WINPR_JSON* capabilities =
++			    WINPR_JSON_GetObjectItemCaseSensitive(result, "capabilities");
++			helper->acquireToken = WINPR_JSON_IsTrue(
++			    WINPR_JSON_GetObjectItemCaseSensitive(capabilities, "acquire_token"));
+ 			if (resp)
+ 				WINPR_JSON_Delete(resp);
+ 		}
+@@ -684,12 +762,55 @@ void aad_auth_helper_stop(AadAuthHelper* helper)
+ 	if (helper->hCmdOutRead)
+ 		(void)CloseHandle(helper->hCmdOutRead);
+ 
+-	free(helper->buf);
++	winpr_znfree(helper->buf, helper->bufLen);
+ 	free(helper->exe);
+ 	free(helper->userAgent);
+ 	free(helper);
+ }
+ 
++WINPR_ATTR_NODISCARD
++static BOOL aad_auth_helper_acquire_token(AadAuthHelper* helper, const char* scope,
++                                          const char* req_cnf, char** token)
++{
++	const UINT32 id = ++helper->nextId;
++	char* request = build_token_request(id, scope, req_cnf);
++	if (!request)
++		return FALSE;
++	helper->tokenRequest = TRUE;
++	WINPR_JSON* response = (strlen(request) <= AAD_TOKEN_MAX_MESSAGE)
++	                           ? wait_for_token_response(helper, id, request)
++	                           : nullptr;
++	helper->tokenRequest = FALSE;
++	free(request);
++	if (!response)
++	{
++		(void)TerminateProcess(helper->hProcess, 1);
++		(void)WaitForSingleObject(helper->hProcess, INFINITE);
++		return FALSE;
++	}
++	WINPR_JSON* error = WINPR_JSON_GetObjectItemCaseSensitive(response, "error");
++	const char* message =
++	    WINPR_JSON_GetStringValue(WINPR_JSON_GetObjectItemCaseSensitive(error, "message"));
++	if (message && (strcmp(message, "user_cancelled") == 0))
++		freerdp_abort_connect_context(&helper->context->context);
++	WINPR_JSON* result =
++	    error ? nullptr : WINPR_JSON_GetObjectItemCaseSensitive(response, "result");
++	const char* returnedScope =
++	    WINPR_JSON_GetStringValue(WINPR_JSON_GetObjectItemCaseSensitive(result, "scope"));
++	const char* returnedKey =
++	    WINPR_JSON_GetStringValue(WINPR_JSON_GetObjectItemCaseSensitive(result, "req_cnf"));
++	const char* access =
++	    WINPR_JSON_GetStringValue(WINPR_JSON_GetObjectItemCaseSensitive(result, "access_token"));
++	if (returnedScope && returnedKey && access && *access && (strcmp(returnedScope, scope) == 0) &&
++	    (strcmp(returnedKey, req_cnf) == 0) &&
++	    !freerdp_shall_disconnect_context(&helper->context->context))
++		*token = _strdup(access);
++	if (access)
++		SecureZeroMemory((void*)access, strlen(access));
++	WINPR_JSON_Delete(response);
++	return *token != nullptr;
++}
++
+ WINPR_ATTR_MALLOC(winpr_zfree, 1)
+ static char* aad_auth_helper_extract_query_param(const char* url, const char* name)
+ {
+@@ -781,6 +902,15 @@ static BOOL aad_auth_helper_get_rdsaad_access_token(AadAuthHelper* helper,
+ 	rdpClientContext* cctx = helper->context;
+ 	WINPR_ASSERT(cctx);
+ 
++	*token = nullptr;
++	if (helper->acquireToken && (tokenType == FREERDP_CLIENT_AAD_TOKEN_REQUEST))
++	{
++		if (aad_auth_helper_acquire_token(helper, scope, req_cnf, token))
++			return TRUE;
++		if (!aad_auth_helper_is_running(helper) || freerdp_shall_disconnect_context(&cctx->context))
++			return FALSE;
++	}
++
+ 	const char* title = "FreeRDP WebView - AAD access token";
+ 	if (requestType == FREERDP_CLIENT_AAD_AVD_AUTH_REQUEST)
+ 		title = "FreeRDP WebView - AVD access token";
+diff --git a/client/common/client.c b/client/common/client.c
+index df22cc9ed..a73a67f4a 100644
+--- a/client/common/client.c
++++ b/client/common/client.c
+@@ -3353,6 +3353,8 @@ BOOL client_failsafe_get_access_token(freerdp* instance, AccessTokenType tokenTy
+ 		if (rc)
+ 			return rc;
+ 	}
++	if (freerdp_shall_disconnect_context(instance->context))
++		return FALSE;
+ 	{
+ 		va_list ap = WINPR_C_ARRAY_INIT;
+ 		va_start(ap, count);
+diff --git a/client/common/test/CMakeLists.txt b/client/common/test/CMakeLists.txt
+index f6d35b681..4d599c6ac 100644
+--- a/client/common/test/CMakeLists.txt
++++ b/client/common/test/CMakeLists.txt
+@@ -18,6 +18,9 @@ set(${MODULE_PREFIX}_TESTS
+ if(BUILD_TESTING_INTERNAL)
+   list(APPEND ${MODULE_PREFIX}_TESTS TestClientTouch.c)
+ endif()
++if(UNIX AND WITH_AAD)
++  list(APPEND ${MODULE_PREFIX}_TESTS TestClientAadAuthHelper.c)
++endif()
+ 
+ set(FUZZERS TestFuzzClientRdpFile.c)
+ 
+@@ -38,6 +41,14 @@ set_target_properties(${MODULE_NAME} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TEST
+ foreach(test ${${MODULE_PREFIX}_TESTS})
+   get_filename_component(TestName ${test} NAME_WE)
+   add_test(NAME ${TestName} COMMAND ${MODULE_NAME} ${TestName})
++  if(TestName STREQUAL "TestClientAadAuthHelper")
++    set_tests_properties(${TestName} PROPERTIES TIMEOUT 20)
++  endif()
+ endforeach()
+ 
+ set_property(TARGET ${MODULE_NAME} PROPERTY FOLDER "FreeRDP/Client/Test")
++
++if(UNIX AND WITH_AAD)
++  add_test(NAME TestClientAadAuthHelperDeadline COMMAND ${MODULE_NAME} TestClientAadAuthHelper --deadline)
++  set_tests_properties(TestClientAadAuthHelperDeadline PROPERTIES TIMEOUT 130)
++endif()
+diff --git a/client/common/test/TestClientAadAuthHelper.c b/client/common/test/TestClientAadAuthHelper.c
+new file mode 100644
+index 000000000..fcefbf975
+--- /dev/null
++++ b/client/common/test/TestClientAadAuthHelper.c
+@@ -0,0 +1,166 @@
++/* SPDX-License-Identifier: Apache-2.0 */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include <winpr/crt.h>
++#include <winpr/thread.h>
++#include <freerdp/client.h>
++#include <freerdp/client/aad_helper.h>
++#include <freerdp/utils/signal.h>
++
++static DWORD WINAPI cancel_request(void* arg)
++{
++	Sleep(500);
++	freerdp_abort_connect_context(arg);
++	return 0;
++}
++
++static BOOL test_case(const char* mode)
++{
++	BOOL valid = FALSE;
++	char* token = nullptr;
++	char* largeScope = nullptr;
++	HANDLE cancel = nullptr;
++	char events[] = "/tmp/freerdp-aad-helper-XXXXXX";
++	const int fd = mkstemp(events);
++	if (fd < 0)
++		return FALSE;
++	close(fd);
++	setenv("FREERDP_AAD_TEST_MODE", mode, 1);
++	setenv("FREERDP_AAD_TEST_EVENTS", events, 1);
++
++	RDP_CLIENT_ENTRY_POINTS entry = { .Size = sizeof(entry),
++	                                  .Version = RDP_CLIENT_INTERFACE_VERSION,
++	                                  .ContextSize = sizeof(rdpClientContext) };
++	rdpContext* context = freerdp_client_context_new(&entry);
++	AadAuthHelper* helper = nullptr;
++	if (!context || !freerdp_settings_set_string(context->settings, FreeRDP_AadAuthHelper,
++	                                             TEST_SOURCE_DIR "/aad_token_helper.py"))
++		goto out;
++	helper = aad_auth_helper_start((rdpClientContext*)context);
++	if (!helper)
++		goto out;
++	if ((strcmp(mode, "hang") == 0) || (strcmp(mode, "blocked-write") == 0))
++	{
++		cancel = CreateThread(nullptr, 0, cancel_request, context, 0, nullptr);
++		if (!cancel)
++			goto out;
++	}
++	if (strcmp(mode, "blocked-write") == 0)
++	{
++		largeScope = calloc(60001, 1);
++		if (!largeScope)
++			goto out;
++		memset(largeScope, 'x', 60000);
++	}
++	BOOL success = FALSE;
++	if (strcmp(mode, "cancelled") == 0)
++	{
++		rdpClientContext* cctx = (rdpClientContext*)context;
++		cctx->aadHelper = helper;
++		success = client_failsafe_get_access_token(context->instance, ACCESS_TOKEN_TYPE_AAD, &token,
++		                                           2, "encoded-host-scope", "first-key");
++		helper = cctx->aadHelper;
++		cctx->aadHelper = nullptr;
++	}
++	else if (strcmp(mode, "gateway") == 0)
++		success = aad_auth_helper_get_access_token(helper, ACCESS_TOKEN_TYPE_AVD, &token, 0);
++	else
++		success = aad_auth_helper_get_access_token(helper, ACCESS_TOKEN_TYPE_AAD, &token, 2,
++		                                           largeScope ? largeScope : "encoded-host-scope",
++		                                           "first-key");
++	const BOOL expectSuccess = (strcmp(mode, "success") == 0) || (strcmp(mode, "fragmented") == 0);
++	valid = expectSuccess ? success && token && (strcmp(token, "prototype-host-token") == 0)
++	                      : !success && !token;
++	free(token);
++	token = nullptr;
++	if (valid && expectSuccess)
++	{
++		valid = aad_auth_helper_get_access_token(helper, ACCESS_TOKEN_TYPE_AAD, &token, 2,
++		                                         "encoded-host-scope", "second-key") &&
++		        token && (strcmp(token, "prototype-host-token") == 0);
++	}
++	if ((strcmp(mode, "cancelled") == 0) || (strcmp(mode, "hang") == 0) ||
++	    (strcmp(mode, "blocked-write") == 0))
++		valid = valid && freerdp_shall_disconnect_context(context);
++out:
++	free(token);
++	free(largeScope);
++	if (cancel)
++	{
++		WaitForSingleObject(cancel, INFINITE);
++		CloseHandle(cancel);
++	}
++	aad_auth_helper_stop(helper);
++	freerdp_client_context_free(context);
++	FILE* log = fopen(events, "r");
++	if (log)
++	{
++		char data[1024] = { 0 };
++		(void)fread(data, 1, sizeof(data) - 1, log);
++		fclose(log);
++		const BOOL legacy = (strcmp(mode, "legacy") == 0) ||
++		                    (strcmp(mode, "false-capability") == 0) ||
++		                    (strcmp(mode, "string-capability") == 0) ||
++		                    (strcmp(mode, "gateway") == 0) || (strcmp(mode, "blocked-write") == 0);
++		const BOOL noNavigate =
++		    (strcmp(mode, "success") == 0) || (strcmp(mode, "fragmented") == 0) ||
++		    (strcmp(mode, "cancelled") == 0) || (strcmp(mode, "hang") == 0) ||
++		    (strcmp(mode, "deadline") == 0) || (strcmp(mode, "oversized") == 0) ||
++		    (strcmp(mode, "crash") == 0) || (strcmp(mode, "malformed") == 0) ||
++		    (strcmp(mode, "blocked-write") == 0);
++		valid = valid && (!!strstr(data, "acquire_token\n") != legacy) &&
++		        (!!strstr(data, "navigate\n") != noNavigate);
++	}
++	else
++		valid = FALSE;
++	unlink(events);
++	unsetenv("FREERDP_AAD_TEST_MODE");
++	unsetenv("FREERDP_AAD_TEST_EVENTS");
++	if (!valid)
++		fprintf(stderr, "AAD helper case failed: %s\n", mode);
++	return valid;
++}
++
++int TestClientAadAuthHelper(int argc, char** argv)
++{
++	if (freerdp_handle_signals() != 0)
++		return 1;
++	if ((argc > 1) && (strcmp(argv[1], "--deadline") == 0))
++		return test_case("deadline") ? 0 : 1;
++	if (argc > 1)
++	{
++		RDP_CLIENT_ENTRY_POINTS entry = { .Size = sizeof(entry),
++		                                  .Version = RDP_CLIENT_INTERFACE_VERSION,
++		                                  .ContextSize = sizeof(rdpClientContext) };
++		rdpContext* context = freerdp_client_context_new(&entry);
++		if (!context)
++			return 1;
++		BOOL valid = freerdp_settings_set_string(context->settings, FreeRDP_AadAuthHelper, argv[1]);
++		for (size_t i = 0; valid && (i < 2); i++)
++		{
++			char* token = nullptr;
++			valid = client_failsafe_get_access_token(context->instance, ACCESS_TOKEN_TYPE_AAD,
++			                                         &token, 2, "encoded-host-scope",
++			                                         i == 0 ? "first-key" : "second-key") &&
++			        token && (strcmp(token, "prototype-host-token") == 0);
++			free(token);
++		}
++		freerdp_client_context_free(context);
++		return valid ? 0 : 1;
++	}
++	const char* modes[] = { "success",     "fragmented",     "legacy",       "false-capability",
++	                        "unavailable", "unknown-method", "wrong-scope",  "stale-key",
++	                        "empty",       "wrong-type",     "missing",      "cancelled",
++	                        "crash",       "oversized",      "hang",         "string-capability",
++	                        "gateway",     "malformed",      "blocked-write" };
++	for (size_t i = 0; i < ARRAYSIZE(modes); i++)
++	{
++		if (!test_case(modes[i]))
++			return 1;
++	}
++	return 0;
++}
+diff --git a/client/common/test/aad_token_helper.py b/client/common/test/aad_token_helper.py
+new file mode 100755
+index 000000000..685454eab
+--- /dev/null
++++ b/client/common/test/aad_token_helper.py
+@@ -0,0 +1,85 @@
++#!/usr/bin/env python3
++"""Local-only fixture for the real FreeRDP helper transport."""
++
++import json
++import fcntl
++import os
++import sys
++import time
++
++
++args = dict(arg.split("=", 1) for arg in sys.argv[1:])
++reader = os.fdopen(int(args["--cmdInFd"][1:], 16), "r")
++writer = os.fdopen(int(args["--cmdOutFd"][1:], 16), "w")
++mode = os.environ["FREERDP_AAD_TEST_MODE"]
++with open(os.environ["FREERDP_AAD_TEST_EVENTS"], "a") as events:
++    for line in reader:
++        request = json.loads(line)
++        method = request["method"]
++        events.write(method + "\n")
++        events.flush()
++        response = {"jsonrpc": "2.0", "id": request.get("id")}
++        if method == "hello":
++            result = {"protocol_version": 1}
++            if mode != "legacy":
++                result["capabilities"] = {"acquire_token": mode != "false-capability"}
++            if mode == "string-capability":
++                result["capabilities"]["acquire_token"] = "true"
++            if mode == "blocked-write" and hasattr(fcntl, "F_SETPIPE_SZ"):
++                fcntl.fcntl(reader.fileno(), fcntl.F_SETPIPE_SZ, 4096)
++            response["result"] = result
++        elif method == "acquire_token":
++            params = request["params"]
++            assert params["scope"] == "encoded-host-scope"
++            assert params["req_cnf"] in ("first-key", "second-key")
++            assert params["timeout_ms"] == 120000
++            if mode == "crash":
++                sys.exit(0)
++            if mode == "malformed":
++                writer.write("not-json\n")
++                writer.flush()
++                sys.exit(0)
++            if mode in ("hang", "deadline"):
++                time.sleep(300)
++            if mode == "oversized":
++                writer.write("x" * 65537 + "\n")
++                writer.flush()
++                continue
++            if mode in ("unavailable", "cancelled", "unknown-method"):
++                message = "user_cancelled" if mode == "cancelled" else "unavailable"
++                response["error"] = {"code": -32601 if mode == "unknown-method" else 1,
++                                     "message": message}
++            else:
++                result = {"scope": params["scope"], "req_cnf": params["req_cnf"],
++                          "access_token": "prototype-host-token"}
++                if mode == "wrong-scope":
++                    result["scope"] = "other-scope"
++                elif mode == "stale-key":
++                    result["req_cnf"] = "old-key"
++                elif mode == "empty":
++                    result["access_token"] = ""
++                elif mode == "wrong-type":
++                    result["access_token"] = 42
++                elif mode == "missing":
++                    del result["access_token"]
++                response["result"] = result
++        elif method == "navigate":
++            response["error"] = {"code": 1, "message": "user_cancelled"}
++        elif method == "shutdown":
++            response["result"] = None
++        elif method == "exit":
++            break
++        else:
++            raise AssertionError(method)
++        data = json.dumps(response) + "\n"
++        if mode == "fragmented" and method == "acquire_token":
++            writer.write('{"jsonrpc":"2.0","id":0,"result":{}}\n')
++            writer.flush()
++            for char in data:
++                writer.write(char)
++                writer.flush()
++        else:
++            writer.write(data)
++            writer.flush()
++        if method == "hello" and mode == "blocked-write":
++            time.sleep(300)
+-- 
+2.56.1
+

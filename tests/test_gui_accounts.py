@@ -279,7 +279,6 @@ def test_selected_monitors_have_visible_selection_in_both_themes(app, monkeypatc
         dialog.destroy()
 
 
-
 def test_selected_monitors_requires_detected_nonempty_selection(app, monkeypatch):
     monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: [])
     app._open_settings(None)

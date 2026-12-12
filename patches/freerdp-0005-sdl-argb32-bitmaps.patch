@@ -1,0 +1,210 @@
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index c4fae1251..61e958d13 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -202,6 +202,14 @@ installwithrpath(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMP
+ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ 
+ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
++  add_executable(TestSDLVideoOverlay test/TestSDLVideoOverlay.cpp sdl_window.cpp
++                 sdl_utils.cpp sdl_overlay.cpp sdl_overlay_model.cpp)
++  target_link_libraries(TestSDLVideoOverlay PRIVATE ${LIBS})
++  set_target_properties(TestSDLVideoOverlay PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  add_test(NAME TestSDLVideoOverlay COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLVideoOverlay)
++  set_tests_properties(TestSDLVideoOverlay PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software")
++  set_property(TARGET TestSDLVideoOverlay PROPERTY FOLDER "FreeRDP/Client/Test")
++
+   add_executable(TestSDLRendererGeometry test/TestSDLRendererGeometry.cpp)
+   target_link_libraries(TestSDLRendererGeometry PRIVATE freerdp-client SDL3::Headers)
+   set_target_properties(TestSDLRendererGeometry PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 8a29a44f4..6a7e1c268 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -2524,7 +2524,7 @@ Uint64 SdlContext::rendererAdd(UINT64 mappingId, IWTSBitmapRendererCallback* cal
+ }
+ 
+ bool SdlContext::rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32 height,
+-                               LONG stride)
++                               LONG stride, bool alpha)
+ {
+ 	if (stride <= 0)
+ 		return false;
+@@ -2560,6 +2560,7 @@ bool SdlContext::rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32
+ 		r.width = static_cast<int>(width);
+ 		r.height = static_cast<int>(height);
+ 		r.dirty = true;
++		r.alpha = alpha;
+ 	}
+ 	renderersChanged();
+ 	return true;
+@@ -2629,6 +2630,9 @@ bool SdlContext::presentRenderers()
+ 			const auto& p = placements[kv.first];
+ 			if (p.visible && r.callback && !SDL_RectsEqual(&p.rect, &r.target))
+ 			{
++				// Alpha masks refer to the old target until the callback repaints them.
++				if (r.alpha)
++					r.pixels.clear();
+ 				r.target = p.rect;
+ 				r.callback->AddRef();
+ 				targets.emplace_back(r.callback, WTS_RECT{ p.rect.x, p.rect.y, p.rect.x + p.rect.w,
+@@ -2666,8 +2670,9 @@ bool SdlContext::presentRenderers()
+ 				for (const auto& rc : p.region)
+ 					clip.push_back(toWindow(rc));
+ 				const bool visible = p.visible && !r.pixels.empty();
+-				if (!window.setVideoOverlay(kv.first, r.dirty ? r.pixels.data() : nullptr, r.pitch,
+-				                            r.width, r.height, dst, clip, visible))
++				if (!window.setVideoOverlay(
++				        kv.first, r.dirty && !r.pixels.empty() ? r.pixels.data() : nullptr, r.pitch,
++				        r.width, r.height, dst, clip, visible, r.alpha))
+ 					continue;
+ 			}
+ 			window.updateSurface();
+diff --git a/client/SDL/SDL3/sdl_context.hpp b/client/SDL/SDL3/sdl_context.hpp
+index 511b6fe5c..8909398a3 100644
+--- a/client/SDL/SDL3/sdl_context.hpp
++++ b/client/SDL/SDL3/sdl_context.hpp
+@@ -142,7 +142,7 @@ class SdlContext
+ 	/* rdpContext::bitmapRenderService's renderers (sdl_render_service.cpp), any thread */
+ 	[[nodiscard]] Uint64 rendererAdd(UINT64 mappingId, IWTSBitmapRendererCallback* callback);
+ 	[[nodiscard]] bool rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32 height,
+-	                                 LONG stride);
++	                                 LONG stride, bool alpha = false);
+ 	void rendererRemove(Uint64 id);
+ 
+ 	[[nodiscard]] bool updateWindowList();
+@@ -334,6 +334,7 @@ class SdlContext
+ 		int width = 0;
+ 		int height = 0;
+ 		bool dirty = false;
++		bool alpha = false;
+ 		IWTSBitmapRendererCallback* callback = nullptr; /* a reference */
+ 		SDL_Rect target{};                              /* last OnTargetSizeChanged */
+ 	};
+diff --git a/client/SDL/SDL3/sdl_render_service.cpp b/client/SDL/SDL3/sdl_render_service.cpp
+index 01a1d6992..6ceb9cf23 100644
+--- a/client/SDL/SDL3/sdl_render_service.cpp
++++ b/client/SDL/SDL3/sdl_render_service.cpp
+@@ -137,9 +137,13 @@ namespace
+ 		                              LONG cbStride, DWORD cbImageBuffer,
+ 		                              BYTE* pImageBuffer) override
+ 		{
+-			/* BGRA only (GUID_NULL) */
+ 			static const GUID guid_null = {};
+-			if (!winpr_com_guid_equal(&imageFormat, &guid_null))
++			/* Media Foundation ARGB32 uses BGRA bytes with meaningful alpha. */
++			static const GUID argb32 = {
++				0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
++			};
++			const bool alpha = winpr_com_guid_equal(&imageFormat, &argb32);
++			if (!alpha && !winpr_com_guid_equal(&imageFormat, &guid_null))
+ 				return E_INVALIDARG;
+ 			if (!pImageBuffer || (dwWidth == 0) || (dwHeight == 0) || (dwWidth > 16384) ||
+ 			    (dwHeight > 16384) || (cbStride < static_cast<LONG>(dwWidth * 4)) ||
+@@ -152,7 +156,7 @@ namespace
+ 			    {
+ 				    if (_removed)
+ 					    return;
+-				    if (sdl.rendererFrame(_id, pImageBuffer, dwWidth, dwHeight, cbStride))
++				    if (sdl.rendererFrame(_id, pImageBuffer, dwWidth, dwHeight, cbStride, alpha))
+ 				    {
+ 					    _stats.dwFramesDelivered++;
+ 					    hr = S_OK;
+diff --git a/client/SDL/SDL3/sdl_window.cpp b/client/SDL/SDL3/sdl_window.cpp
+index e270724d8..d2f563cf6 100644
+--- a/client/SDL/SDL3/sdl_window.cpp
++++ b/client/SDL/SDL3/sdl_window.cpp
+@@ -734,7 +734,7 @@ void SdlWindow::drawVideoOverlays()
+ 
+ bool SdlWindow::setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w, int h,
+                                 const SDL_FRect& dst, const std::vector<SDL_FRect>& clip,
+-                                bool visible)
++                                bool visible, bool alpha)
+ {
+ 	if (!_renderer || (w <= 0) || (h <= 0))
+ 		return false;
+@@ -751,11 +751,11 @@ bool SdlWindow::setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w,
+ 			_videoOverlays.erase(id);
+ 			return false;
+ 		}
+-		/* the video is opaque: its alpha is not for us to blend */
+-		std::ignore = SDL_SetTextureBlendMode(o.texture, SDL_BLENDMODE_NONE);
+ 		o.w = w;
+ 		o.h = h;
+ 	}
++	if (!SDL_SetTextureBlendMode(o.texture, alpha ? SDL_BLENDMODE_BLEND : SDL_BLENDMODE_NONE))
++		return false;
+ 	if (pixels && !SDL_UpdateTexture(o.texture, nullptr, pixels, pitch))
+ 	{
+ 		SDL_LogError(SDL_LOG_CATEGORY_RENDER, "SDL_UpdateTexture: %s", SDL_GetError());
+diff --git a/client/SDL/SDL3/sdl_window.hpp b/client/SDL/SDL3/sdl_window.hpp
+index 93ed86256..20df6f376 100644
+--- a/client/SDL/SDL3/sdl_window.hpp
++++ b/client/SDL/SDL3/sdl_window.hpp
+@@ -114,7 +114,7 @@ class SdlWindow
+ 	 *  uploaded when not null */
+ 	[[nodiscard]] bool setVideoOverlay(Uint64 id, const void* pixels, int pitch, int w, int h,
+ 	                                   const SDL_FRect& dst, const std::vector<SDL_FRect>& clip,
+-	                                   bool visible);
++	                                   bool visible, bool alpha = false);
+ 	/** @brief drops the overlays `keep` returns false for */
+ 	void pruneVideoOverlays(const std::function<bool(Uint64)>& keep);
+ 
+diff --git a/client/SDL/SDL3/test/TestSDLVideoOverlay.cpp b/client/SDL/SDL3/test/TestSDLVideoOverlay.cpp
+new file mode 100644
+index 000000000..d07b6f876
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSDLVideoOverlay.cpp
+@@ -0,0 +1,52 @@
++#include "../sdl_window.hpp"
++
++#include <array>
++#include <cstdio>
++
++static bool pixel(SDL_Renderer* renderer, int x, int y, Uint8 red, Uint8 green, Uint8 blue)
++{
++	SDL_Surface* image = SDL_RenderReadPixels(renderer, nullptr);
++	Uint8 r = 0, g = 0, b = 0, a = 0;
++	const bool rc = image && SDL_ReadSurfacePixel(image, x, y, &r, &g, &b, &a) && r == red &&
++	                g == green && b == blue;
++	if (!rc)
++		(void)fprintf(stderr, "pixel (%d,%d) was %u,%u,%u, expected %u,%u,%u\n", x, y, r, g, b, red,
++		              green, blue);
++	SDL_DestroySurface(image);
++	return rc;
++}
++
++int main()
++{
++	if (!SDL_Init(SDL_INIT_VIDEO))
++		return 1;
++	bool rc = false;
++	{
++		auto window = SdlWindow::create(SDL_GetPrimaryDisplay(), "Video overlay test",
++		                                SDL_WINDOW_HIDDEN, 32, 32);
++		std::array<Uint8, 4 * 4 * 4> pixels{};
++		for (size_t i = 0; i < pixels.size(); i += 4)
++		{
++			pixels[i + 1] = 255;
++			pixels[i + 3] = i < 4 * 4 ? 0 : 255;
++		}
++		const SDL_FRect dst{ 0, 0, 32, 32 };
++		const std::vector<SDL_FRect> clip{ { 0, 0, 16, 32 } };
++		rc = window.renderer() && window.fill(Uint8{ 0 }, 0, 255) &&
++		     window.setVideoOverlay(1, pixels.data(), 16, 4, 4, dst, clip, true, true);
++		window.updateSurface();
++		rc = pixel(window.renderer(), 4, 2, 0, 0, 255) && rc;
++		rc = pixel(window.renderer(), 4, 20, 0, 255, 0) && rc;
++		rc = pixel(window.renderer(), 24, 20, 0, 0, 255) && rc;
++		// GUID_NULL callers keep opaque rendering, even when alpha bytes are zero.
++		rc = window.setVideoOverlay(1, nullptr, 16, 4, 4, dst, clip, true, false) && rc;
++		window.updateSurface();
++		rc = pixel(window.renderer(), 4, 2, 0, 255, 0) && rc;
++		rc = pixel(window.renderer(), 24, 20, 0, 0, 255) && rc;
++		rc = window.setVideoOverlay(1, nullptr, 16, 4, 4, dst, clip, false, true) && rc;
++		window.updateSurface();
++		rc = pixel(window.renderer(), 4, 20, 0, 0, 255) && rc;
++	}
++	SDL_Quit();
++	return rc ? 0 : 1;
++}

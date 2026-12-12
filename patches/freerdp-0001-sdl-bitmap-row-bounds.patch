@@ -1,0 +1,28 @@
+From 39815ac58d4ea8f7b938cb6dc9b48d1c5334a73f Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 09:05:45 -0600
+Subject: [PATCH] Fix SDL bitmap row bounds validation
+
+Validate the final byte in each copied bitmap row instead of probing one byte past the row boundary.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ client/SDL/SDL3/sdl_context.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index 2e5d67b34..a49530038 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -2546,7 +2546,7 @@ bool SdlContext::rendererFrame(Uint64 id, const BYTE* data, UINT32 width, UINT32
+ 			try
+ 			{
+ 				auto& ptr = r.pixels.at(offset);
+-				std::ignore = r.pixels.at(end);
++				std::ignore = r.pixels.at(end - 1);
+ 				memcpy(&ptr, &data[dataoffset], row);
+ 			}
+ 			catch (std::out_of_range& ex)
+-- 
+2.56.1
+

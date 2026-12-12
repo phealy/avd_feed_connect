@@ -1,0 +1,251 @@
+From c406cccd51659c2423aa299edcd6f723148a4946 Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 09:06:03 -0600
+Subject: [PATCH] Clip SDL mapped renderers to visible regions
+
+Derive mapped-renderer placement from validated visible geometry so empty or out-of-bounds regions remain hidden, with focused clipping regressions.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ client/SDL/SDL3/CMakeLists.txt                |  6 ++
+ client/SDL/SDL3/sdl_context.cpp               | 34 +-------
+ client/SDL/SDL3/sdl_renderer_geometry.hpp     | 62 ++++++++++++++
+ .../SDL/SDL3/test/TestSDLRendererGeometry.cpp | 81 +++++++++++++++++++
+ 4 files changed, 152 insertions(+), 31 deletions(-)
+ create mode 100644 client/SDL/SDL3/sdl_renderer_geometry.hpp
+ create mode 100644 client/SDL/SDL3/test/TestSDLRendererGeometry.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index 2a64613b0..c4fae1251 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -202,6 +202,12 @@ installwithrpath(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMP
+ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ 
+ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
++  add_executable(TestSDLRendererGeometry test/TestSDLRendererGeometry.cpp)
++  target_link_libraries(TestSDLRendererGeometry PRIVATE freerdp-client SDL3::Headers)
++  set_target_properties(TestSDLRendererGeometry PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  add_test(NAME TestSDLRendererGeometry COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLRendererGeometry)
++  set_property(TARGET TestSDLRendererGeometry PROPERTY FOLDER "FreeRDP/Client/Test")
++
+   find_package(SDL3_ttf REQUIRED)
+   add_executable(TestSDLWidgetText test/TestSDLWidgetText.cpp sdl_utils.cpp)
+   target_link_libraries(TestSDLWidgetText PRIVATE sdl3-dialogs freerdp-client freerdp SDL3_ttf::SDL3_ttf)
+diff --git a/client/SDL/SDL3/sdl_context.cpp b/client/SDL/SDL3/sdl_context.cpp
+index a49530038..8a29a44f4 100644
+--- a/client/SDL/SDL3/sdl_context.cpp
++++ b/client/SDL/SDL3/sdl_context.cpp
+@@ -28,6 +28,7 @@
+ #include "sdl_input_mapping.hpp"
+ #include "sdl_monitor.hpp"
+ #include "sdl_display_offsets.hpp"
++#include "sdl_renderer_geometry.hpp"
+ #include "sdl_pointer.hpp"
+ #include "sdl_touch.hpp"
+ #include "sdl_prefs.hpp"
+@@ -2605,13 +2606,7 @@ bool SdlContext::presentRenderers()
+ 		std::scoped_lock lock(_rendererLock);
+ 
+ 		/* a renderer is placed by its mapping's geometry (MS-RDPEGT), hidden without one */
+-		struct Placement
+-		{
+-			bool visible = false;
+-			SDL_Rect rect{};
+-			std::vector<SDL_Rect> region; /* the visible parts, empty: all of it */
+-		};
+-		std::map<Uint64, Placement> placements;
++		std::map<Uint64, sdl_renderer_geometry::Placement> placements;
+ 		rdpGdi* gdi = _context->gdi;
+ 		GeometryClientContext* geometry = gdi ? gdi->geometry : nullptr;
+ 		if (geometry && geometry->geometries)
+@@ -2623,30 +2618,7 @@ bool SdlContext::presentRenderers()
+ 				    HashTable_GetItemValue(geometry->geometries, &kv.second.mappingId));
+ 				if (!g)
+ 					continue;
+-				Placement p;
+-				p.rect = { static_cast<int>(g->topLevelLeft + g->left),
+-					       static_cast<int>(g->topLevelTop + g->top),
+-					       static_cast<int>(std::max<INT64>(0, g->right - g->left)),
+-					       static_cast<int>(std::max<INT64>(0, g->bottom - g->top)) };
+-				p.visible = (p.rect.w > 0) && (p.rect.h > 0);
+-				/* the region's rectangles are relative to the tracked rectangle */
+-				INT64 area = 0;
+-				for (UINT32 i = 0; g->geometry.rects && (i < g->geometry.nRectCount); i++)
+-				{
+-					const RDP_RECT& r = g->geometry.rects[i];
+-					const int left = std::max(0, static_cast<int>(r.x));
+-					const int top = std::max(0, static_cast<int>(r.y));
+-					const int right = std::min(p.rect.w, r.x + r.width);
+-					const int bottom = std::min(p.rect.h, r.y + r.height);
+-					if ((right <= left) || (bottom <= top))
+-						continue;
+-					area += static_cast<INT64>(right - left) * (bottom - top);
+-					p.region.push_back(
+-					    { p.rect.x + left, p.rect.y + top, right - left, bottom - top });
+-				}
+-				if (area >= static_cast<INT64>(p.rect.w) * p.rect.h)
+-					p.region.clear();
+-				placements[kv.first] = std::move(p);
++				placements[kv.first] = sdl_renderer_geometry::placement(*g);
+ 			}
+ 			HashTable_Unlock(geometry->geometries);
+ 		}
+diff --git a/client/SDL/SDL3/sdl_renderer_geometry.hpp b/client/SDL/SDL3/sdl_renderer_geometry.hpp
+new file mode 100644
+index 000000000..1d7ae65cb
+--- /dev/null
++++ b/client/SDL/SDL3/sdl_renderer_geometry.hpp
+@@ -0,0 +1,62 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL mapped-renderer geometry
++ *
++ * Copyright 2026 FreeRDP contributors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#ifndef FREERDP_CLIENT_SDL_RENDERER_GEOMETRY_HPP
++#define FREERDP_CLIENT_SDL_RENDERER_GEOMETRY_HPP
++
++#include <algorithm>
++#include <vector>
++
++#include <SDL3/SDL_rect.h>
++#include <freerdp/client/geometry.h>
++
++namespace sdl_renderer_geometry
++{
++	struct Placement
++	{
++		bool visible = false;
++		SDL_Rect rect{};
++		std::vector<SDL_Rect> region;
++	};
++
++	inline Placement placement(const MAPPED_GEOMETRY& geometry)
++	{
++		Placement p;
++		p.rect = { static_cast<int>(geometry.topLevelLeft + geometry.left),
++			       static_cast<int>(geometry.topLevelTop + geometry.top),
++			       static_cast<int>(std::max<INT64>(0, geometry.right - geometry.left)),
++			       static_cast<int>(std::max<INT64>(0, geometry.bottom - geometry.top)) };
++		for (UINT32 i = 0; geometry.geometry.rects && (i < geometry.geometry.nRectCount); i++)
++		{
++			const RDP_RECT& r = geometry.geometry.rects[i];
++			const int left = std::max(0, static_cast<int>(r.x));
++			const int top = std::max(0, static_cast<int>(r.y));
++			const int right = std::min(p.rect.w, r.x + r.width);
++			const int bottom = std::min(p.rect.h, r.y + r.height);
++			if ((right <= left) || (bottom <= top))
++				continue;
++			p.region.push_back({ p.rect.x + left, p.rect.y + top, right - left, bottom - top });
++		}
++		// An empty SDL overlay clip means unrestricted rendering, not hidden video.
++		p.visible = !p.region.empty();
++		return p;
++	}
++}
++
++#endif
+diff --git a/client/SDL/SDL3/test/TestSDLRendererGeometry.cpp b/client/SDL/SDL3/test/TestSDLRendererGeometry.cpp
+new file mode 100644
+index 000000000..1c6729678
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSDLRendererGeometry.cpp
+@@ -0,0 +1,81 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL mapped-renderer clipping tests
++ *
++ * Copyright 2026 FreeRDP contributors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "../sdl_renderer_geometry.hpp"
++
++#include <cstdio>
++
++static bool expect(bool value, const char* message)
++{
++	if (!value)
++		(void)fprintf(stderr, "FAIL: %s\n", message);
++	return value;
++}
++
++int main()
++{
++	using sdl_renderer_geometry::placement;
++	MAPPED_GEOMETRY geometry{};
++	geometry.topLevelLeft = -200;
++	geometry.topLevelTop = 100;
++	geometry.left = 10;
++	geometry.top = 20;
++	geometry.right = 110;
++	geometry.bottom = 100;
++	bool rc = expect(!placement(geometry).visible,
++	                 "an empty visible region must not display an unclipped video");
++
++	RDP_RECT full{ 0, 0, 100, 80 };
++	geometry.geometry.rects = &full;
++	geometry.geometry.nRectCount = 1;
++	auto p = placement(geometry);
++	rc &= expect(p.visible && p.region.size() == 1, "a full visible region displays the video");
++	rc &= expect(p.rect.x == -190 && p.rect.y == 120,
++	             "tracked coordinates are relative to the top-level window");
++
++	RDP_RECT outside{ 200, 200, 10, 10 };
++	geometry.geometry.rects = &outside;
++	rc &= expect(!placement(geometry).visible,
++	             "regions outside the tracked rectangle must not display an unclipped video");
++
++	RDP_RECT partial{ -10, -20, 60, 50 };
++	geometry.geometry.rects = &partial;
++	p = placement(geometry);
++	rc &= expect(p.visible && p.region.size() == 1, "an intersecting region remains visible");
++	if (p.region.size() == 1)
++		rc &= expect(p.region.front().x == -190 && p.region.front().y == 120 &&
++		                 p.region.front().w == 50 && p.region.front().h == 30,
++		             "partial regions are intersected with the tracked rectangle");
++
++	RDP_RECT degenerate{ 20, 20, 0, 20 };
++	geometry.geometry.rects = &degenerate;
++	rc &= expect(!placement(geometry).visible, "a zero-area region must not display the video");
++
++	RDP_RECT overlapping[]{ { 0, 0, 60, 80 }, { 0, 0, 60, 80 } };
++	geometry.geometry.rects = overlapping;
++	geometry.geometry.nRectCount = 2;
++	p = placement(geometry);
++	rc &= expect(p.visible && p.region.size() == 2,
++	             "overlapping partial regions do not imply that the whole video is visible");
++	if (p.region.size() == 2)
++		rc &= expect(p.region.front().x == -190 && p.region.front().w == 60,
++		             "partial clipping preserves the covered part of the video");
++
++	return rc ? 0 : 1;
++}
+-- 
+2.56.1
+

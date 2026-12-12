@@ -75,7 +75,9 @@ A combined view of all accounts is deferred to a later release.
 
 FreeRDP's `/sec:aad` needs a fresh, proof-of-possession session-host token at
 connect time, separate from the workspace/gateway access token. The bundled
-client first requests it from the launcher over a private inherited socket.
+client first requests it using the optional `acquire_token` capability of
+FreeRDP's existing `/azure:auth-helper` protocol. A small helper process relays
+the protocol over a private, per-connection Unix socket to the running launcher.
 The launcher uses the selected account's cached refresh token and FreeRDP's
 current connection key, preserving rotated refresh tokens in the existing
 keyring-backed store. Session-host access tokens are not cached on disk,

@@ -1,0 +1,66 @@
+From 81197b31451da837ab8e3fe09ac028c4985020af Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 09:23:51 -0600
+Subject: [PATCH] Prefer interoperable H.264 receive parameters
+
+Restrict advertised H.264 receive formats to Constrained Baseline with packetization mode 1 while leaving other codecs and sender capabilities unchanged.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ README.md                                       |  6 ++++++
+ vendor/webrtc-sys/src/video_decoder_factory.cpp | 14 ++++++++++++++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/README.md b/README.md
+index de02a2f..c90de1b 100644
+--- a/README.md
++++ b/README.md
+@@ -107,6 +107,12 @@ a command with the module overlaid in a private user namespace and changes nothi
+ 
+ `TEAMS_REDIR_DISABLE=1` in the environment of the FreeRDP process turns the add-in off.
+ 
++### Video codec defaults
++
++Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
++(mode 1). Other receive codecs and the sender's advertised capabilities are
++unchanged. This does not impose a resolution limit.
++
+ ## Tones and call notifications
+ 
+ Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.
+diff --git a/vendor/webrtc-sys/src/video_decoder_factory.cpp b/vendor/webrtc-sys/src/video_decoder_factory.cpp
+index d22ae70..eb7adc7 100644
+--- a/vendor/webrtc-sys/src/video_decoder_factory.cpp
++++ b/vendor/webrtc-sys/src/video_decoder_factory.cpp
+@@ -17,7 +17,9 @@
+ #include "livekit/video_decoder_factory.h"
+ 
+ #include <modules/video_coding/codecs/av1/av1_svc_config.h>
++
+ #include "api/environment/environment.h"
++#include "api/video_codecs/h264_profile_level_id.h"
+ #include "api/video_codecs/av1_profile.h"
+ #include "api/video_codecs/sdp_video_format.h"
+ #include "livekit/objc_video_factory.h"
+@@ -115,6 +117,18 @@ std::vector<webrtc::SdpVideoFormat> VideoDecoderFactory::GetSupportedFormats()
+   formats.push_back(webrtc::SdpVideoFormat(
+       webrtc::SdpVideoFormat::AV1Profile0(),
+       webrtc::LibaomAv1EncoderSupportedScalabilityModes()));
++  // Use the common WebRTC Constrained Baseline/non-interleaved H264 format.
++  std::erase_if(formats, [](const webrtc::SdpVideoFormat& format) {
++    if (!absl::EqualsIgnoreCase(format.name, webrtc::kH264CodecName))
++      return false;
++    const auto profile =
++        webrtc::ParseSdpForH264ProfileLevelId(format.parameters);
++    const auto mode = format.parameters.find("packetization-mode");
++    return !profile ||
++           profile->profile !=
++               webrtc::H264Profile::kProfileConstrainedBaseline ||
++           mode == format.parameters.end() || mode->second != "1";
++  });
+   return formats;
+ }
+ 
+-- 
+2.56.1
+

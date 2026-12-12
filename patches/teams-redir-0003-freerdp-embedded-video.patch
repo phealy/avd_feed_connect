@@ -1,0 +1,1832 @@
+From d165362af3dfc9a309a91d580c60e7cf8a1a84b4 Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 09:24:05 -0600
+Subject: [PATCH] Embed video through FreeRDP rendering services
+
+Add an optional bitmap-render service bridge with per-stream lifetime handling, host callbacks, API negotiation, geometry mapping, and graceful popup fallback for older runtimes.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ CMakeLists.txt                  |  41 ++++
+ Cargo.lock                      |   1 +
+ README.md                       |  21 +-
+ crates/ffi/Cargo.toml           |   1 +
+ crates/ffi/src/lib.rs           | 415 +++++++++++++++++++++++++++++++-
+ crates/rpc/src/config.rs        |   3 +
+ crates/rpc/src/core.rs          |  33 ++-
+ crates/rpc/src/host.rs          |   3 +
+ crates/rpc/src/media_objects.rs |  86 ++++++-
+ crates/rpc/src/redirector.rs    |  13 +-
+ crates/rpc/src/video.rs         |   1 +
+ shim/shim.c                     |  56 ++++-
+ shim/video.c                    | 315 ++++++++++++++++++++++++
+ shim/video.h                    |  12 +
+ tests/shim_test.c               | 321 ++++++++++++++++++++++--
+ 15 files changed, 1269 insertions(+), 53 deletions(-)
+ create mode 100644 shim/video.c
+ create mode 100644 shim/video.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 4747d43..9581912 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3,6 +3,25 @@ project(teams-redir C)
+ 
+ find_package(PkgConfig REQUIRED)
+ pkg_check_modules(FREERDP REQUIRED IMPORTED_TARGET freerdp3 winpr3)
++include(CheckIncludeFile)
++set(CMAKE_REQUIRED_INCLUDES ${FREERDP_INCLUDE_DIRS})
++check_include_file(freerdp/wts_services.h HAVE_FREERDP_WTS_SERVICES)
++if(HAVE_FREERDP_WTS_SERVICES)
++  include(CheckCSourceCompiles)
++  check_c_source_compiles("#include <freerdp/wts_services.h>
++    int main(void) {
++      IWTSBitmapRenderService* service = 0;
++      (void)service->lpVtbl->GetMappedRenderer;
++      return 0;
++    }" HAVE_FREERDP_BITMAP_RENDER_SERVICE)
++  if(NOT HAVE_FREERDP_BITMAP_RENDER_SERVICE)
++    set(HAVE_FREERDP_WTS_SERVICES OFF)
++  endif()
++endif()
++pkg_check_modules(SWSCALE QUIET IMPORTED_TARGET libswscale libavutil)
++if(NOT SWSCALE_FOUND)
++  set(HAVE_FREERDP_WTS_SERVICES OFF)
++endif()
+ find_package(Threads REQUIRED)
+ # libwebrtc's screen capture talks to xdg-desktop-portal with GDBus.
+ pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0)
+@@ -55,6 +74,11 @@ endif()
+ 
+ # FreeRDP loads /dvc:teams-redir from lib<name>-client.so and calls DVCPluginEntry.
+ add_library(teams-redir-client MODULE shim/shim.c)
++if(HAVE_FREERDP_WTS_SERVICES)
++  target_compile_definitions(teams-redir-client PRIVATE HAVE_FREERDP_WTS_SERVICES)
++  target_sources(teams-redir-client PRIVATE shim/video.c)
++  target_link_libraries(teams-redir-client PRIVATE PkgConfig::SWSCALE)
++endif()
+ add_dependencies(teams-redir-client teams_redir_rust)
+ target_include_directories(teams-redir-client PRIVATE ${CMAKE_BINARY_DIR}/include)
+ target_compile_options(teams-redir-client PRIVATE -Wall -Wextra -fvisibility=hidden)
+@@ -72,7 +96,24 @@ install(TARGETS teams-redir-client LIBRARY DESTINATION lib/freerdp3)
+ # Drives the built module through FreeRDP's DVC plugin interface with a mock channel manager.
+ enable_testing()
+ add_executable(shim_test tests/shim_test.c)
++if(HAVE_FREERDP_WTS_SERVICES)
++  target_compile_definitions(shim_test PRIVATE HAVE_FREERDP_WTS_SERVICES)
++  target_sources(shim_test PRIVATE shim/video.c)
++  target_link_libraries(shim_test PRIVATE PkgConfig::SWSCALE)
++  target_include_directories(shim_test PRIVATE ${CMAKE_BINARY_DIR}/include)
++  add_test(NAME video_bridge COMMAND shim_test --video-only)
++  add_test(NAME shim_embedded COMMAND ${CMAKE_COMMAND} -E env TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/test-state
++           TEAMS_REDIR_TRANSCRIPTS=off $<TARGET_FILE:shim_test> $<TARGET_FILE:teams-redir-client> --embedded)
++endif()
+ target_link_libraries(shim_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
+ add_dependencies(shim_test teams-redir-client)
+ add_test(NAME shim COMMAND ${CMAKE_COMMAND} -E env TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/test-state
+          TEAMS_REDIR_TRANSCRIPTS=off $<TARGET_FILE:shim_test> $<TARGET_FILE:teams-redir-client>)
++
++# This test binary itself uses only the pre-service ABI, so it also runs on older FreeRDP.
++add_executable(shim_legacy_test tests/shim_test.c)
++target_link_libraries(shim_legacy_test PRIVATE PkgConfig::FREERDP ${CMAKE_DL_LIBS})
++add_dependencies(shim_legacy_test teams-redir-client)
++add_test(NAME shim_legacy COMMAND ${CMAKE_COMMAND} -E env
++         TEAMS_REDIR_STATE_DIR=${CMAKE_BINARY_DIR}/legacy-test-state TEAMS_REDIR_TRANSCRIPTS=off
++         $<TARGET_FILE:shim_legacy_test> $<TARGET_FILE:teams-redir-client>)
+diff --git a/Cargo.lock b/Cargo.lock
+index b18d33f..1742d70 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1582,6 +1582,7 @@ dependencies = [
+  "serde_json",
+  "teams-redir-media",
+  "teams-redir-rpc",
++ "teams-redir-videoipc",
+ ]
+ 
+ [[package]]
+diff --git a/README.md b/README.md
+index c90de1b..8322634 100644
+--- a/README.md
++++ b/README.md
+@@ -113,6 +113,11 @@ Incoming H.264 uses Constrained Baseline with non-interleaved RTP packetization
+ (mode 1). Other receive codecs and the sender's advertised capabilities are
+ unchanged. This does not impose a resolution limit.
+ 
++The embedded video service is optional too. When building against older FreeRDP
++headers, or loading the add-in on a compatible older FreeRDP/WinPR runtime without
++the service, calls retain the separate `teams-redir-video` popup windows. A modern
++client without an active bitmap-rendering service also uses that fallback.
++
+ ## Tones and call notifications
+ 
+ Teams asks the client to play a ringing tone and a call-ended tone from a URL on Microsoft's CDN.
+@@ -150,7 +155,18 @@ Cameras appear in Teams' device list, and when Teams asks for a camera the add-i
+ call negotiates. **The camera is on only while Teams has the video on**: muting the camera in Teams
+ closes the device, so its light goes off.
+ 
+-A FreeRDP add-in has no window to draw in, so remote pictures and your own self view are shown by
++This development branch uses FreeRDP's accepted
++[`IWTSBitmapRenderService`](https://github.com/FreeRDP/FreeRDP/blob/master/include/freerdp/wts_services.h)
++when built against headers providing it, with libswscale/libavutil available, and run in a frontend
++that offers the service. Teams' geometry mapping IDs select mapped renderers; FreeRDP handles
++placement, visible-region clipping and presentation inside the session window. The plugin converts
++I420 frames to BGRA and applies Teams' fit/mirroring settings before submitting them. Video remains
++experimental and requires live AVD/Teams validation.
++
++The upstream SDL frontend implements this service on Wayland and X11. **TODO:** support the separate
++`xfreerdp` X11 frontend through the same upstream API; no X11 adapter is included in this branch.
++
++Without an available rendering service, remote pictures and your own self view are shown by
+ a small helper program, `teams-redir-video` (`crates/video-window`, SDL3, Wayland and X11), which the
+ add-in starts when the first picture arrives. It opens **one ordinary window per video element**
+ that Teams creates (see below for when). It honours mirroring, object-fit and visibility
+@@ -318,7 +334,8 @@ video works in a call; sending your own screen is new and still being tested.
+ 
+ ### Why does the video open in a separate window?
+ 
+-A FreeRDP add-in has no way to draw inside the RDP window. Each video gets its own window instead
++The embedded path requires a FreeRDP frontend offering `IWTSBitmapRenderService`, such as upstream
++SDL. Otherwise, each video gets its own window instead
+ (application id `teams-redir-video`), which you can tile or float with a window rule, or, with
+ `TEAMS_REDIR_VIDEO_LAYOUT=tiled`, all the cameras share one window. See [Video](#video).
+ 
+diff --git a/crates/ffi/Cargo.toml b/crates/ffi/Cargo.toml
+index c3dbe3d..6e11b53 100644
+--- a/crates/ffi/Cargo.toml
++++ b/crates/ffi/Cargo.toml
+@@ -17,3 +17,4 @@ libwebrtc = ["media/libwebrtc"]
+ rpc.workspace = true
+ media.workspace = true
+ serde_json.workspace = true
++videoipc.workspace = true
+diff --git a/crates/ffi/src/lib.rs b/crates/ffi/src/lib.rs
+index eb9fe5c..8079cc9 100644
+--- a/crates/ffi/src/lib.rs
++++ b/crates/ffi/src/lib.rs
+@@ -9,17 +9,19 @@
+ 
+ #![allow(non_camel_case_types)]
+ 
++use std::collections::HashMap;
+ use std::ffi::{CStr, c_char, c_int, c_void};
+ use std::panic::{AssertUnwindSafe, catch_unwind};
+-use std::sync::Arc;
++use std::sync::{Arc, Mutex};
+ 
+ use rpc::{Channel, Config, ConnId, Core, Host, LogLevel, SessionInfo};
+ 
+ pub const TR_CH_WEBRTC: c_int = 1;
+ pub const TR_CH_CPC: c_int = 2;
+ 
+-/// Callbacks into the shim. They are called from the dispatcher thread and must be thread-safe.
++/// Callbacks into the shim. They may run on dispatcher or media threads and must be thread-safe.
+ #[repr(C)]
++#[derive(Clone, Copy)]
+ pub struct tr_host_api {
+     pub user: *mut c_void,
+     /// Sends one complete message on a connection. Returns 0 on success.
+@@ -30,6 +32,175 @@ pub struct tr_host_api {
+     pub close: Option<unsafe extern "C" fn(user: *mut c_void, conn: u32)>,
+     /// `level` uses wLog's numbering (0 trace … 4 error). `msg` is NUL-terminated.
+     pub log: Option<unsafe extern "C" fn(user: *mut c_void, level: c_int, msg: *const c_char)>,
++    pub video_control:
++        Option<unsafe extern "C" fn(user: *mut c_void, window: u32, state: *const tr_video_state)>,
++    pub video_frame: Option<
++        unsafe extern "C" fn(
++            user: *mut c_void,
++            window: u32,
++            width: u32,
++            height: u32,
++            y: *const u8,
++            u: *const u8,
++            v: *const u8,
++        ),
++    >,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy)]
++pub struct tr_video_state {
++    pub left: i32,
++    pub top: i32,
++    pub right: i32,
++    pub bottom: i32,
++    pub mapping_id: u64,
++    pub use_mapping: u32,
++    pub visible: u32,
++    pub mirror: u32,
++    pub fit: u32,
++}
++
++type VideoState = Arc<Mutex<Option<tr_video_state>>>;
++
++struct CVideoSurface {
++    api: tr_host_api,
++    states: Mutex<HashMap<u32, VideoState>>,
++}
++
++unsafe impl Send for CVideoSurface {}
++unsafe impl Sync for CVideoSurface {}
++
++impl CVideoSurface {
++    fn update(&self, window: u32, edit: impl FnOnce(&mut tr_video_state)) {
++        let element = self
++            .states
++            .lock()
++            .unwrap()
++            .entry(window)
++            .or_insert_with(|| {
++                Arc::new(Mutex::new(Some(tr_video_state {
++                    left: 0,
++                    top: 0,
++                    right: 0,
++                    bottom: 0,
++                    mapping_id: 0,
++                    use_mapping: 0,
++                    visible: 1,
++                    mirror: 0,
++                    fit: 1,
++                })))
++            })
++            .clone();
++        let mut state = element.lock().unwrap();
++        let Some(state) = state.as_mut() else {
++            return;
++        };
++        edit(state);
++        if let Some(control) = self.api.video_control {
++            // SAFETY: the shim copies state synchronously; api outlives this surface.
++            unsafe { control(self.api.user, window, state) };
++        }
++    }
++}
++
++impl rpc::video::VideoSurface for CVideoSurface {
++    fn geometry(&self, window: u32, rect: Option<[i32; 4]>, mapping: Option<u64>) {
++        self.update(window, |state| {
++            if let Some([left, top, right, bottom]) = rect {
++                (state.left, state.top, state.right, state.bottom) = (left, top, right, bottom);
++            }
++            if let Some(id) = mapping {
++                state.mapping_id = id;
++                state.use_mapping = 1;
++            }
++        });
++    }
++
++    fn frame(&self, window: u32, frame: &media::VideoFrame) {
++        let w = frame.width as usize;
++        let h = frame.height as usize;
++        if w == 0
++            || h == 0
++            || w > 4096
++            || h > 4096
++            || frame.y.len() < w * h
++            || frame.u.len() < w.div_ceil(2) * h.div_ceil(2)
++            || frame.v.len() < w.div_ceil(2) * h.div_ceil(2)
++        {
++            return;
++        }
++        let element = self.states.lock().unwrap().get(&window).cloned();
++        let Some(element) = element else {
++            return;
++        };
++        let state = element.lock().unwrap();
++        if state.is_none() {
++            return;
++        }
++        if let Some(submit) = self.api.video_frame {
++            // SAFETY: VideoFrame contains tightly packed owned I420 planes. The shim copies
++            // them before returning; the per-stream lock serializes submission with destruction.
++            unsafe {
++                submit(
++                    self.api.user,
++                    window,
++                    frame.width,
++                    frame.height,
++                    frame.y.as_ptr(),
++                    frame.u.as_ptr(),
++                    frame.v.as_ptr(),
++                )
++            };
++        }
++    }
++
++    fn control(&self, message: videoipc::Message) {
++        use videoipc::Message;
++        match message {
++            Message::Close { window } => {
++                let element = self.states.lock().unwrap().get(&window).cloned();
++                let Some(element) = element else {
++                    return;
++                };
++                let mut state = element.lock().unwrap();
++                if state.take().is_some()
++                    && let Some(control) = self.api.video_control
++                {
++                    // SAFETY: null state explicitly destroys a surface.
++                    unsafe { control(self.api.user, window, std::ptr::null()) };
++                }
++                let mut states = self.states.lock().unwrap();
++                if states
++                    .get(&window)
++                    .is_some_and(|current| Arc::ptr_eq(current, &element))
++                {
++                    states.remove(&window);
++                }
++            }
++            Message::Visible { window, visible } => {
++                self.update(window, |s| s.visible = u32::from(visible))
++            }
++            Message::Mirror { window, mirrored } => {
++                self.update(window, |s| s.mirror = u32::from(mirrored))
++            }
++            Message::Fit { window, fit } => self.update(window, |s| s.fit = fit as u32),
++            _ => {}
++        }
++    }
++}
++
++impl Drop for CVideoSurface {
++    fn drop(&mut self) {
++        if let Some(control) = self.api.video_control {
++            for (window, element) in self.states.get_mut().unwrap() {
++                // SAFETY: dropping the core joins its dispatcher and stops its video producers.
++                if element.lock().unwrap().take().is_some() {
++                    unsafe { control(self.api.user, *window, std::ptr::null()) };
++                }
++            }
++        }
++    }
+ }
+ 
+ pub struct tr_core {
+@@ -38,6 +209,7 @@ pub struct tr_core {
+ 
+ struct CHost {
+     api: tr_host_api,
++    video: Option<Arc<CVideoSurface>>,
+ }
+ 
+ // The shim guarantees the callbacks and `user` are usable from any thread.
+@@ -53,6 +225,11 @@ fn channel_from(ch: c_int) -> Option<Channel> {
+ }
+ 
+ impl Host for CHost {
++    fn video_surface(&self) -> Option<Arc<dyn rpc::video::VideoSurface>> {
++        self.video
++            .as_ref()
++            .map(|v| v.clone() as Arc<dyn rpc::video::VideoSurface>)
++    }
+     fn write(&self, conn: ConnId, data: &[u8]) -> bool {
+         match self.api.write {
+             // SAFETY: the shim supplied the callback with this contract.
+@@ -106,8 +283,14 @@ pub unsafe extern "C" fn tr_core_new(
+         // SAFETY: checked non-null; the struct is plain data.
+         let api = unsafe { std::ptr::read(api) };
+         let session = SessionInfo::from_json(&unsafe { c_str(session_json) });
++        let video = (api.video_frame.is_some() && api.video_control.is_some()).then(|| {
++            Arc::new(CVideoSurface {
++                api,
++                states: Mutex::new(HashMap::new()),
++            })
++        });
+         let core = Core::new(
+-            Arc::new(CHost { api }),
++            Arc::new(CHost { api, video }),
+             Config::from_env(),
+             session,
+             engine(),
+@@ -217,12 +400,234 @@ pub unsafe extern "C" fn tr_core_free(c: *mut tr_core) {
+ #[cfg(test)]
+ mod tests {
+     use std::ffi::CString;
+-    use std::sync::Mutex;
++    use std::sync::{Condvar, Mutex, mpsc};
++    use std::time::Duration;
+ 
+     use super::*;
+ 
+     static WRITES: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::new(Vec::new());
+ 
++    #[derive(Default)]
++    struct VideoCalls {
++        states: Vec<Option<tr_video_state>>,
++        frames: usize,
++    }
++
++    unsafe extern "C" fn video_control(user: *mut c_void, _: u32, state: *const tr_video_state) {
++        // SAFETY: this test supplies a live Mutex for the duration of all callbacks.
++        let calls = unsafe { &*user.cast::<Mutex<VideoCalls>>() };
++        calls
++            .lock()
++            .unwrap()
++            .states
++            .push(unsafe { state.as_ref() }.copied());
++    }
++
++    unsafe extern "C" fn video_frame(
++        user: *mut c_void,
++        _: u32,
++        _: u32,
++        _: u32,
++        _: *const u8,
++        _: *const u8,
++        _: *const u8,
++    ) {
++        // SAFETY: same test-owned callback state as video_control.
++        let calls = unsafe { &*user.cast::<Mutex<VideoCalls>>() };
++        calls.lock().unwrap().frames += 1;
++    }
++
++    struct BlockingVideoCalls {
++        frames: mpsc::Sender<u32>,
++        closed: mpsc::Sender<u32>,
++        release: Mutex<bool>,
++        ready: Condvar,
++    }
++
++    impl BlockingVideoCalls {
++        fn unblock(&self) {
++            *self.release.lock().unwrap() = true;
++            self.ready.notify_all();
++        }
++    }
++
++    unsafe extern "C" fn blocking_video_control(
++        user: *mut c_void,
++        window: u32,
++        state: *const tr_video_state,
++    ) {
++        // SAFETY: the test owns this state until every callback thread has joined.
++        let calls = unsafe { &*user.cast::<BlockingVideoCalls>() };
++        if state.is_null() {
++            let _ = calls.closed.send(window);
++        }
++    }
++
++    unsafe extern "C" fn blocking_video_frame(
++        user: *mut c_void,
++        window: u32,
++        _: u32,
++        _: u32,
++        _: *const u8,
++        _: *const u8,
++        _: *const u8,
++    ) {
++        // SAFETY: same test-owned callback state as blocking_video_control.
++        let calls = unsafe { &*user.cast::<BlockingVideoCalls>() };
++        let _ = calls.frames.send(window);
++        if window == 1 {
++            let _release = calls
++                .ready
++                .wait_while(calls.release.lock().unwrap(), |release| !*release)
++                .unwrap();
++        }
++    }
++
++    fn blocking_video_surface(calls: &BlockingVideoCalls) -> CVideoSurface {
++        CVideoSurface {
++            api: tr_host_api {
++                user: (calls as *const BlockingVideoCalls).cast_mut().cast(),
++                write: None,
++                close: None,
++                log: None,
++                video_control: Some(blocking_video_control),
++                video_frame: Some(blocking_video_frame),
++            },
++            states: Mutex::new(HashMap::new()),
++        }
++    }
++
++    #[test]
++    fn blocked_video_stream_does_not_block_another_stream() {
++        use rpc::video::VideoSurface;
++        let (frames, received) = mpsc::channel();
++        let (closed, _) = mpsc::channel();
++        let calls = BlockingVideoCalls {
++            frames,
++            closed,
++            release: Mutex::new(false),
++            ready: Condvar::new(),
++        };
++        let video = blocking_video_surface(&calls);
++        video.geometry(1, None, Some(1));
++        video.geometry(2, None, Some(2));
++        let frame = media::VideoFrame {
++            width: 2,
++            height: 2,
++            y: vec![16; 4],
++            u: vec![128],
++            v: vec![128],
++        };
++        std::thread::scope(|scope| {
++            let first = scope.spawn(|| video.frame(1, &frame));
++            let first_ready = received.recv_timeout(Duration::from_secs(5));
++            let second = scope.spawn(|| {
++                video.control(videoipc::Message::Mirror {
++                    window: 2,
++                    mirrored: true,
++                });
++                video.frame(2, &frame);
++            });
++            let second_ready = received.recv_timeout(Duration::from_secs(5));
++            calls.unblock();
++            first.join().unwrap();
++            second.join().unwrap();
++            assert_eq!(first_ready, Ok(1));
++            assert_eq!(second_ready, Ok(2));
++        });
++    }
++
++    #[test]
++    fn closing_video_waits_for_its_frame_and_rejects_late_frames() {
++        use rpc::video::VideoSurface;
++        let (frames, received) = mpsc::channel();
++        let (closed, destroyed) = mpsc::channel();
++        let calls = BlockingVideoCalls {
++            frames,
++            closed,
++            release: Mutex::new(false),
++            ready: Condvar::new(),
++        };
++        let video = blocking_video_surface(&calls);
++        video.geometry(1, None, Some(1));
++        let frame = media::VideoFrame {
++            width: 2,
++            height: 2,
++            y: vec![16; 4],
++            u: vec![128],
++            v: vec![128],
++        };
++        std::thread::scope(|scope| {
++            let first = scope.spawn(|| video.frame(1, &frame));
++            let first_ready = received.recv_timeout(Duration::from_secs(5));
++            let close = scope.spawn(|| video.control(videoipc::Message::Close { window: 1 }));
++            let early_close = destroyed.recv_timeout(Duration::from_millis(100));
++            calls.unblock();
++            first.join().unwrap();
++            close.join().unwrap();
++            assert_eq!(first_ready, Ok(1));
++            assert_eq!(early_close, Err(mpsc::RecvTimeoutError::Timeout));
++            assert_eq!(destroyed.recv_timeout(Duration::from_secs(5)), Ok(1));
++        });
++        video.frame(1, &frame);
++        assert!(received.try_recv().is_err());
++    }
++
++    #[test]
++    fn embedded_video_tracks_mapping_visibility_and_stops_frames_after_close() {
++        use rpc::video::VideoSurface;
++        let calls = Mutex::new(VideoCalls::default());
++        let api = tr_host_api {
++            user: (&calls as *const Mutex<VideoCalls>).cast_mut().cast(),
++            write: None,
++            close: None,
++            log: None,
++            video_control: Some(video_control),
++            video_frame: Some(video_frame),
++        };
++        let video = CVideoSurface {
++            api,
++            states: Mutex::new(HashMap::new()),
++        };
++        video.geometry(7, Some([-100, 0, 100, 100]), None);
++        video.geometry(7, None, Some(u64::MAX));
++        video.control(videoipc::Message::Visible {
++            window: 7,
++            visible: false,
++        });
++        video.control(videoipc::Message::Mirror {
++            window: 7,
++            mirrored: true,
++        });
++        {
++            let calls = calls.lock().unwrap();
++            let last = calls.states.last().unwrap().unwrap();
++            assert_eq!(last.left, -100);
++            assert_eq!(last.mapping_id, u64::MAX);
++            assert_eq!((last.use_mapping, last.visible, last.mirror), (1, 0, 1));
++        }
++        let frame = media::VideoFrame {
++            width: 2,
++            height: 2,
++            y: vec![16; 4],
++            u: vec![128],
++            v: vec![128],
++        };
++        video.frame(7, &frame);
++        video.frame(
++            7,
++            &media::VideoFrame {
++                y: vec![],
++                ..frame.clone()
++            },
++        );
++        video.control(videoipc::Message::Close { window: 7 });
++        video.frame(7, &frame);
++        let calls = calls.lock().unwrap();
++        assert_eq!(calls.frames, 1);
++        assert!(calls.states.last().unwrap().is_none());
++    }
++
+     unsafe extern "C" fn write(_: *mut c_void, conn: u32, data: *const u8, len: usize) -> c_int {
+         WRITES.lock().unwrap().push((
+             conn,
+@@ -238,6 +643,8 @@ mod tests {
+             write: Some(write),
+             close: None,
+             log: None,
++            video_control: None,
++            video_frame: None,
+         };
+         let session = CString::new(r#"{"display":{"width":800,"height":600}}"#).unwrap();
+         unsafe {
+diff --git a/crates/rpc/src/config.rs b/crates/rpc/src/config.rs
+index 066b95a..4afe5b6 100644
+--- a/crates/rpc/src/config.rs
++++ b/crates/rpc/src/config.rs
+@@ -44,6 +44,8 @@ pub struct Identity {
+ 
+ #[derive(Debug, Clone)]
+ pub struct Config {
++    /// Set by the host only when a frontend-neutral compositor is available.
++    pub embedded_video: bool,
+     pub enabled: bool,
+     pub cpc: CpcMode,
+     pub state_dir: PathBuf,
+@@ -173,6 +175,7 @@ impl Config {
+             vdi_vendor: 5,
+         };
+         Config {
++            embedded_video: false,
+             enabled: var("TEAMS_REDIR_DISABLE").as_deref() != Some("1"),
+             cpc,
+             state_dir,
+diff --git a/crates/rpc/src/core.rs b/crates/rpc/src/core.rs
+index 818d0cf..15a9a37 100644
+--- a/crates/rpc/src/core.rs
++++ b/crates/rpc/src/core.rs
+@@ -18,10 +18,10 @@ use crate::devices::{Device, DeviceSource, SystemDevices, media_device_infos};
+ use crate::host::{Channel, ConnId, Host, LogLevel};
+ use crate::media_objects;
+ use crate::mediadevices;
+-use crate::screens;
+ use crate::notify::{self, Notifier};
+ use crate::peerconnection::{self, Deferred, PeerConnections};
+ use crate::redirector;
++use crate::screens;
+ 
+ /// Merge patch for the `ClientHello`, read at every `VMHello`; see `proto::patch`.
+ pub const CLIENT_HELLO_PATCH: &str = "clienthello-patch.json";
+@@ -63,7 +63,7 @@ impl Core {
+ 
+     pub fn with_devices(
+         host: Arc<dyn Host>,
+-        config: Config,
++        mut config: Config,
+         session: SessionInfo,
+         devices: Arc<dyn DeviceSource>,
+         engine: Arc<dyn MediaEngine>,
+@@ -79,11 +79,16 @@ impl Core {
+         });
+         // Pictures go to the helper that owns the video windows, unless video is switched off.
+         let surface: Arc<dyn crate::video::VideoSurface> = if config.video {
+-            let log_host = host.clone();
+-            Arc::new(crate::video::HelperSurface::new(
+-                config.video_helper.clone(),
+-                Arc::new(move |m| log_host.log(LogLevel::Warn, m)),
+-            ))
++            if let Some(surface) = host.video_surface() {
++                config.embedded_video = true;
++                surface
++            } else {
++                let log_host = host.clone();
++                Arc::new(crate::video::HelperSurface::new(
++                    config.video_helper.clone(),
++                    Arc::new(move |m| log_host.log(LogLevel::Warn, m)),
++                ))
++            }
+         } else {
+             Arc::new(crate::video::NullSurface)
+         };
+@@ -111,8 +116,7 @@ impl Core {
+                 let join = thread::Builder::new()
+                     .name("teams-redir-dev".into())
+                     .spawn(move || {
+-                        while let Err(mpsc::RecvTimeoutError::Timeout) =
+-                            stop_rx.recv_timeout(every)
++                        while let Err(mpsc::RecvTimeoutError::Timeout) = stop_rx.recv_timeout(every)
+                         {
+                             if tx.send(Input::Devices(devices.list())).is_err() {
+                                 break;
+@@ -802,7 +806,10 @@ mod tests {
+         let events = device_events(&host, 1);
+         assert_eq!(events.len(), 1, "{events:?}");
+         let ev = &events[0];
+-        assert_eq!(ev["rpcEventTarget"], json!({"rpcObjectType": "MediaDevices"}));
++        assert_eq!(
++            ev["rpcEventTarget"],
++            json!({"rpcObjectType": "MediaDevices"})
++        );
+         assert_eq!(ev["hr"], json!(0));
+         let list = ev["rpcEventArgs"]["mediaDevices"].as_array().unwrap();
+         assert!(list.iter().any(|d| d["deviceId"] == json!("headset")));
+@@ -819,7 +826,11 @@ mod tests {
+     fn the_watcher_notices_a_change_by_itself() {
+         let host = Arc::new(MockHost::default());
+         let source = Arc::new(ChangingDevices(Mutex::new(Ok(vec![mic("laptop", true)]))));
+-        let c = core_with_source(&host, &[("TEAMS_REDIR_DEVICE_POLL_MS", "200")], source.clone());
++        let c = core_with_source(
++            &host,
++            &[("TEAMS_REDIR_DEVICE_POLL_MS", "200")],
++            source.clone(),
++        );
+         c.channel_opened(1, Channel::Webrtc);
+         c.data(1, ENUMERATE);
+         c.flush();
+diff --git a/crates/rpc/src/host.rs b/crates/rpc/src/host.rs
+index 0c9d4b2..a8314a5 100644
+--- a/crates/rpc/src/host.rs
++++ b/crates/rpc/src/host.rs
+@@ -31,6 +31,9 @@ pub type ConnId = u32;
+ /// What the core needs from the process it runs in. Called from the dispatcher thread, so the
+ /// implementation must be thread-safe.
+ pub trait Host: Send + Sync + 'static {
++    fn video_surface(&self) -> Option<std::sync::Arc<dyn crate::video::VideoSurface>> {
++        None
++    }
+     /// Sends one complete message on a connection. Returns false if it could not be sent.
+     fn write(&self, conn: ConnId, data: &[u8]) -> bool;
+     /// Closes a connection (used when the core disables itself after a panic).
+diff --git a/crates/rpc/src/media_objects.rs b/crates/rpc/src/media_objects.rs
+index ff7e492..11ba82e 100644
+--- a/crates/rpc/src/media_objects.rs
++++ b/crates/rpc/src/media_objects.rs
+@@ -35,6 +35,17 @@ pub const TRANSCEIVER: &str = "RTCRtpTransceiver";
+ pub const SENDER: &str = "RTCRtpSender";
+ pub const DATA_CHANNEL: &str = "RTCDataChannel";
+ 
++fn parse_video_rect(value: &Value) -> Option<[i32; 4]> {
++    let number = |name| i32::try_from(value.get(name)?.as_i64()?).ok();
++    let rect = [
++        number("left")?,
++        number("top")?,
++        number("right")?,
++        number("bottom")?,
++    ];
++    (rect[0] <= rect[2] && rect[1] <= rect[3]).then_some(rect)
++}
++
+ /// True for the object types this module handles.
+ pub fn handles(object_type: &str) -> bool {
+     matches!(
+@@ -359,6 +370,10 @@ impl PeerConnections {
+                 bound: None,
+             },
+         );
++        if kind == Kind::Video {
++            let rect = req.args_array().get(2).and_then(parse_video_rect);
++            self.surface.geometry(id as u32, rect, None);
++        }
+         ok(req, format!("MediaElement {id} {}", req.args))
+     }
+ 
+@@ -553,11 +568,20 @@ impl PeerConnections {
+             _ => None,
+         };
+         if let (Some(visible), true) = (visible, self.is_video(id)) {
++            let mapping = req.args_array().get(1).and_then(|v| {
++                v.as_str()
++                    .and_then(|s| s.parse::<u64>().ok())
++                    .or_else(|| v.as_u64())
++            });
++            if let Some(mapping) = mapping {
++                self.surface.geometry(id as u32, None, Some(mapping));
++            }
+             self.surface.control(videoipc::Message::Visible {
+                 window: id as u32,
+                 visible,
+             });
+         }
++
+         ok(
+             req,
+             format!("MediaElement {id} visibility {} -> {visible:?}", req.args),
+@@ -922,12 +946,15 @@ fn strings(v: &Value) -> Vec<&str> {
+     }
+ }
+ 
+-
+ /// A constraint value: a number, or an object with `exact`, `max` or `ideal` (in that order of
+ /// preference), as in `getUserMedia`.
+ fn constraint_number(v: &Value) -> Option<f64> {
+     v.as_f64()
+-        .or_else(|| ["exact", "max", "ideal"].iter().find_map(|k| v[*k].as_f64()))
++        .or_else(|| {
++            ["exact", "max", "ideal"]
++                .iter()
++                .find_map(|k| v[*k].as_f64())
++        })
+         .filter(|n| n.is_finite() && *n > 0.0)
+ }
+ 
+@@ -942,6 +969,53 @@ mod tests {
+     use crate::devices::fake::*;
+     use crate::peerconnection::PeerConnections;
+ 
++    #[test]
++    fn geometry_parser_rejects_reversed_and_out_of_range_rectangles() {
++        assert_eq!(
++            parse_video_rect(&json!({"left":-100,"top":0,"right":100,"bottom":50})),
++            Some([-100, 0, 100, 50])
++        );
++        assert!(parse_video_rect(&json!({"left":100,"top":0,"right":0,"bottom":50})).is_none());
++        assert!(
++            parse_video_rect(&json!({"left":0,"top":0,"right":4294967296u64,"bottom":50}))
++                .is_none()
++        );
++        assert!(parse_video_rect(&json!({"left":0,"top":0,"right":5})).is_none());
++    }
++
++    #[test]
++    fn visibility_forwards_the_full_geometry_mapping_token() {
++        use std::sync::Mutex;
++        struct Sink(Mutex<Vec<u64>>);
++        impl crate::video::VideoSurface for Sink {
++            fn geometry(&self, _: u32, _: Option<[i32; 4]>, mapping: Option<u64>) {
++                if let Some(id) = mapping {
++                    self.0.lock().unwrap().push(id);
++                }
++            }
++            fn frame(&self, _: u32, _: &media::VideoFrame) {}
++            fn control(&self, _: videoipc::Message) {}
++        }
++        let sink = Arc::new(Sink(Mutex::new(Vec::new())));
++        let mut r = rig();
++        r.0.surface = sink.clone();
++        call(
++            &mut r,
++            "MediaElement",
++            7,
++            "createMediaElement",
++            r#"["video","",{"left":0,"top":0,"right":0,"bottom":0}]"#,
++        );
++        call(
++            &mut r,
++            "MediaElement",
++            7,
++            "notifyVisibilityChanged",
++            r#"[true,"9223415772510227732"]"#,
++        );
++        assert_eq!(*sink.0.lock().unwrap(), vec![9223415772510227732]);
++    }
++
+     fn rig() -> (PeerConnections, FakeDevices) {
+         let defer: crate::peerconnection::Defer = Arc::new(|_| ());
+         (
+@@ -991,7 +1065,13 @@ mod tests {
+                 r#"[{{"mediaStreamRpcObjectId":{s},"id":"8eb0","kind":"screenshare","label":"Session Desktop"}}]"#
+             );
+             assert_eq!(
+-                call(&mut r, "MediaStreamTrack", t, "createMediaStreamTrack", &track)["hr"],
++                call(
++                    &mut r,
++                    "MediaStreamTrack",
++                    t,
++                    "createMediaStreamTrack",
++                    &track
++                )["hr"],
+                 json!(0)
+             );
+             assert_eq!(r.0.local_tracks[&t].track.kind(), Kind::Video);
+diff --git a/crates/rpc/src/redirector.rs b/crates/rpc/src/redirector.rs
+index b7c1ee0..3c78166 100644
+--- a/crates/rpc/src/redirector.rs
++++ b/crates/rpc/src/redirector.rs
+@@ -42,6 +42,12 @@ pub fn handle(
+ ) -> Option<Outcome> {
+     match req.name.as_str() {
+         "setVersionInfo" => Some(set_version_info(config, session, devices, req)),
++        // Per-element placement and occlusion come from MS-RDPEGT mappings. This is
++        // redirector-wide metadata, not the destination rectangle of a video tile.
++        "notifyClipRectChanged" if config.embedded_video => Some(Outcome {
++            replies: envelope::ok_empty(req).into_iter().collect(),
++            note: Some("redirector clip notification; using per-element geometry mappings".into()),
++        }),
+         // `rtcSession` is not in the Windows add-in; the unknown-method reply it gets from the core
+         // is what the shipped client sends (`msrdc-reply-structures.md` §3a). Its arguments are
+         // logged by the core.
+@@ -125,7 +131,7 @@ pub fn session_info_args(config: &Config, session: &SessionInfo, microphone: boo
+         },
+         "session": { "vdiMode": 0, "endpointId": config.endpoint_id() },
+         "features": {
+-            "clipRectMode": "disabled",
++            "clipRectMode": if config.embedded_video { "clipRegion" } else { "disabled" },
+             "screenshare": if config.screen_share { "enabled" } else { "disabled" },
+             "multimonitorscreenshare": "disabled",
+                         "unifiedplan": "enabled",
+@@ -244,7 +250,10 @@ mod tests {
+         let on = session_info_args(&config(), &s, true);
+         assert_eq!(on["features"]["screenshare"], json!("enabled"));
+         assert_eq!(on["features"]["multimonitorscreenshare"], json!("disabled"));
+-        for (key, value) in [("TEAMS_REDIR_SCREENSHARE", "off"), ("TEAMS_REDIR_VIDEO", "off")] {
++        for (key, value) in [
++            ("TEAMS_REDIR_SCREENSHARE", "off"),
++            ("TEAMS_REDIR_VIDEO", "off"),
++        ] {
+             let off = Config::from_lookup(move |k| (k == key).then(|| value.to_owned()));
+             assert!(!off.screen_share);
+             let args = session_info_args(&off, &s, true);
+diff --git a/crates/rpc/src/video.rs b/crates/rpc/src/video.rs
+index 2db3675..b3c8d1e 100644
+--- a/crates/rpc/src/video.rs
++++ b/crates/rpc/src/video.rs
+@@ -17,6 +17,7 @@ use videoipc::{MAGIC, Message};
+ 
+ /// Receives what the video elements show. Called from engine threads, so it must not block.
+ pub trait VideoSurface: Send + Sync {
++    fn geometry(&self, _window: u32, _rect: Option<[i32; 4]>, _mapping: Option<u64>) {}
+     /// The newest picture of a window. A picture that has not been shown when the next arrives is
+     /// dropped.
+     fn frame(&self, window: u32, frame: &VideoFrame);
+diff --git a/shim/shim.c b/shim/shim.c
+index 058cf4a..68e235d 100644
+--- a/shim/shim.c
++++ b/shim/shim.c
+@@ -18,6 +18,9 @@
+ #include <winpr/wlog.h>
+ 
+ #include "tr_core.h"
++#ifdef HAVE_FREERDP_WTS_SERVICES
++#include "video.h"
++#endif
+ 
+ #define TR_PLUGIN_NAME "teams-redir"
+ #define TR_NUM_CHANNELS 2
+@@ -25,9 +28,9 @@
+  * accepted connection gets its own slot and id. */
+ #define TR_MAX_CONNS 32
+ 
+-static const char* const tr_channel_names[TR_NUM_CHANNELS + 1] = {
+-	NULL, "com.microsoft.rdc.dvc.webrtc.1", "com.microsoft.rdc.dvc.cpc.1"
+-};
++static const char* const tr_channel_names[TR_NUM_CHANNELS + 1] = { NULL,
++                                                                   "com.microsoft.rdc.dvc.webrtc.1",
++                                                                   "com.microsoft.rdc.dvc.cpc.1" };
+ 
+ typedef struct TrPlugin TrPlugin;
+ 
+@@ -63,8 +66,27 @@ struct TrPlugin
+ 	CRITICAL_SECTION lock;
+ 	TrConn conns[TR_MAX_CONNS];
+ 	uint32_t next_id;
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	rdpContext* context;
++	tr_video_sink* video;
++#endif
+ };
+ 
++#ifdef HAVE_FREERDP_WTS_SERVICES
++static void tr_video_control(void* user, uint32_t window, const tr_video_state* state)
++{
++	TrPlugin* p = user;
++	tr_video_sink_control(p->video, window, state);
++}
++
++static void tr_video_frame(void* user, uint32_t window, uint32_t width, uint32_t height,
++                           const uint8_t* y, const uint8_t* u, const uint8_t* v)
++{
++	TrPlugin* p = user;
++	tr_video_sink_frame(p->video, window, width, height, y, u, v);
++}
++#endif
++
+ /* Caller holds the lock. */
+ static TrConn* tr_find(TrPlugin* p, uint32_t id)
+ {
+@@ -155,7 +177,8 @@ static UINT tr_on_data_received(IWTSVirtualChannelCallback* cb, wStream* data)
+ 
+ 	if (!data)
+ 		return CHANNEL_RC_OK;
+-	tr_core_data(c->plugin->core, c->id, Stream_ConstPointer(data), Stream_GetRemainingLength(data));
++	tr_core_data(c->plugin->core, c->id, Stream_ConstPointer(data),
++	             Stream_GetRemainingLength(data));
+ 	return CHANNEL_RC_OK;
+ }
+ 
+@@ -181,8 +204,8 @@ static UINT tr_on_close(IWTSVirtualChannelCallback* cb)
+ 	return CHANNEL_RC_OK;
+ }
+ 
+-static UINT tr_on_new_connection(IWTSListenerCallback* lcb, IWTSVirtualChannel* channel,
+-                                 BYTE* Data, BOOL* pbAccept, IWTSVirtualChannelCallback** ppCallback)
++static UINT tr_on_new_connection(IWTSListenerCallback* lcb, IWTSVirtualChannel* channel, BYTE* Data,
++                                 BOOL* pbAccept, IWTSVirtualChannelCallback** ppCallback)
+ {
+ 	TrListener* l = (TrListener*)lcb;
+ 	TrPlugin* p = l->plugin;
+@@ -238,6 +261,15 @@ static UINT tr_initialize(IWTSPlugin* plugin, IWTSVirtualChannelManager* mgr)
+ 	api.write = tr_host_write;
+ 	api.close = tr_host_close;
+ 	api.log = tr_host_log;
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	p->video = tr_video_sink_new(p->context);
++	if (p->video)
++	{
++		api.video_control = tr_video_control;
++		api.video_frame = tr_video_frame;
++		WLog_Print(p->log, WLOG_INFO, "using upstream IWTSBitmapRenderService");
++	}
++#endif
+ 
+ 	/* The settings are read through the entry points saved in DVCPluginEntry. */
+ 	tr_session_json(p->iface.pInterface, session, sizeof(session));
+@@ -262,10 +294,12 @@ static UINT tr_initialize(IWTSPlugin* plugin, IWTSVirtualChannelManager* mgr)
+ 		p->listeners[ch].plugin = p;
+ 		p->listeners[ch].ch = ch;
+ 
+-		const UINT rc = mgr->CreateListener(mgr, tr_channel_names[ch], 0, &p->listeners[ch].iface, NULL);
++		const UINT rc =
++		    mgr->CreateListener(mgr, tr_channel_names[ch], 0, &p->listeners[ch].iface, NULL);
+ 		if (rc != CHANNEL_RC_OK)
+ 		{
+-			WLog_Print(p->log, WLOG_ERROR, "CreateListener(%s) failed: %u", tr_channel_names[ch], rc);
++			WLog_Print(p->log, WLOG_ERROR, "CreateListener(%s) failed: %u", tr_channel_names[ch],
++			           rc);
+ 			return rc;
+ 		}
+ 		WLog_Print(p->log, WLOG_INFO, "%s: listening", tr_channel_names[ch]);
+@@ -294,6 +328,9 @@ static UINT tr_terminated(IWTSPlugin* plugin)
+ 	 * must not be held here. */
+ 	tr_core_free(p->core);
+ 	p->core = NULL;
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	tr_video_sink_free(p->video);
++#endif
+ 	DeleteCriticalSection(&p->lock);
+ 	free(p);
+ 	return CHANNEL_RC_OK;
+@@ -318,6 +355,9 @@ UINT VCAPITYPE DVCPluginEntry(IDRDYNVC_ENTRY_POINTS* pEntryPoints)
+ 	p->iface.Terminated = tr_terminated;
+ 	/* Initialize receives only the channel manager, so the settings ride in pInterface. */
+ 	p->iface.pInterface = pEntryPoints->GetRdpSettings(pEntryPoints);
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	p->context = pEntryPoints->GetRdpContext ? pEntryPoints->GetRdpContext(pEntryPoints) : NULL;
++#endif
+ 	p->log = WLog_Get("com.freerdp.channels.teams-redir");
+ 	InitializeCriticalSection(&p->lock);
+ 
+diff --git a/shim/video.c b/shim/video.c
+new file mode 100644
+index 0000000..a23db6c
+--- /dev/null
++++ b/shim/video.c
+@@ -0,0 +1,315 @@
++#include "video.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <freerdp/codec/color.h>
++#include <freerdp/wts_services.h>
++#include <libswscale/swscale.h>
++#include <winpr/synch.h>
++
++/* New headers must not make these optional services a runtime dependency. */
++#pragma weak freerdp_get_plugin_service_provider
++#pragma weak winpr_com_base_init
++#pragma weak winpr_com_base_add_ref
++#pragma weak winpr_com_base_release
++#pragma weak winpr_com_base_query
++
++#define TR_MAX_VIDEO 64
++#define TR_MAX_FRAME 4096
++
++typedef struct
++{
++	wComBase com;
++	CRITICAL_SECTION lock;
++	BOOL closed;
++	uint32_t id;
++	tr_video_state state;
++	IWTSBitmapRenderer* renderer;
++	struct SwsContext* converter;
++	UINT32 width, height, targetWidth, targetHeight;
++	BYTE* source;
++	BYTE* output;
++	BYTE* mirrored;
++	size_t sourceCapacity, outputCapacity, mirroredCapacity;
++} TrVideoElement;
++
++struct tr_video_sink
++{
++	CRITICAL_SECTION lock;
++	IWTSBitmapRenderService* service;
++	TrVideoElement* elements[TR_MAX_VIDEO];
++};
++
++static BOOL reserve(BYTE** buffer, size_t* capacity, size_t size)
++{
++	if (*capacity >= size)
++		return TRUE;
++	BYTE* next = realloc(*buffer, size);
++	if (!next)
++		return FALSE;
++	*buffer = next;
++	*capacity = size;
++	return TRUE;
++}
++
++/* The upstream service accepts BGRA, not I420, fit or mirroring metadata. Prepare only
++ * the element's bitmap here; FreeRDP owns placement, clipping and presentation. */
++static HRESULT present(TrVideoElement* e)
++{
++	if (e->closed || !e->renderer || !e->width || !e->height)
++		return S_FALSE;
++	UINT32 width = e->targetWidth ? e->targetWidth : e->width;
++	UINT32 height = e->targetHeight ? e->targetHeight : e->height;
++	if (width > TR_MAX_FRAME || height > TR_MAX_FRAME)
++	{
++		const double scale = MIN((double)TR_MAX_FRAME / width, (double)TR_MAX_FRAME / height);
++		width = MAX(1, (UINT32)(width * scale));
++		height = MAX(1, (UINT32)(height * scale));
++	}
++	UINT32 sx = 0, sy = 0, sw = e->width, sh = e->height;
++	UINT32 dx = 0, dy = 0, dw = width, dh = height;
++	if (e->state.fit == 2) /* cover */
++	{
++		if ((UINT64)sw * height > (UINT64)sh * width)
++			sw = MAX(1, (UINT32)((UINT64)sh * width / height));
++		else
++			sh = MAX(1, (UINT32)((UINT64)sw * height / width));
++		sx = (e->width - sw) / 2;
++		sy = (e->height - sh) / 2;
++	}
++	else if (e->state.fit != 0) /* contain, scale-down, none */
++	{
++		double scale = MIN((double)width / sw, (double)height / sh);
++		if (e->state.fit == 3)
++			scale = MIN(1.0, scale);
++		else if (e->state.fit == 4)
++			scale = 1.0;
++		dw = MAX(1, (UINT32)(sw * scale));
++		dh = MAX(1, (UINT32)(sh * scale));
++		if (dw > width)
++		{
++			sx = (dw - width) / 2;
++			sw = dw = width;
++		}
++		if (dh > height)
++		{
++			sy = (dh - height) / 2;
++			sh = dh = height;
++		}
++		dx = (width - dw) / 2;
++		dy = (height - dh) / 2;
++	}
++	const size_t size = (size_t)width * height * 4;
++	if (!reserve(&e->output, &e->outputCapacity, size) ||
++	    !freerdp_image_fill(e->output, PIXEL_FORMAT_BGRA32, width * 4, 0, 0, width, height,
++	                        FreeRDPGetColor(PIXEL_FORMAT_BGRA32, 0, 0, 0, 255)))
++		return E_OUTOFMEMORY;
++	BOOL copied;
++	if (sw == dw && sh == dh)
++		copied = freerdp_image_copy(e->output, PIXEL_FORMAT_BGRA32, width * 4, dx, dy, dw, dh,
++		                            e->source, PIXEL_FORMAT_BGRA32, e->width * 4, sx, sy, NULL, 0);
++	else
++		copied = freerdp_image_scale(e->output, PIXEL_FORMAT_BGRA32, width * 4, dx, dy, dw, dh,
++		                             e->source, PIXEL_FORMAT_BGRA32, e->width * 4, sx, sy, sw, sh);
++	if (!copied)
++		return E_FAIL;
++	BYTE* pixels = e->output;
++	if (e->state.mirror)
++	{
++		if (!reserve(&e->mirrored, &e->mirroredCapacity, size))
++			return E_FAIL;
++		for (UINT32 row = 0; row < height; row++)
++			for (UINT32 col = 0; col < width; col++)
++				memcpy(e->mirrored + ((size_t)row * width + col) * 4,
++				       e->output + ((size_t)row * width + width - col - 1) * 4, 4);
++		pixels = e->mirrored;
++	}
++	const GUID bgra = { 0 };
++	return e->renderer->lpVtbl->Render(e->renderer, bgra, width, height, width * 4, (DWORD)size,
++	                                   pixels);
++}
++
++WINPR_COM_IUNKNOWN_THUNKS(TrVideoElement, &IID_IWTSBitmapRendererCallback)
++
++static HRESULT WINPR_COM_CALL target_changed(IWTSBitmapRendererCallback* self, WTS_RECT rect)
++{
++	TrVideoElement* e = (TrVideoElement*)self;
++	const INT64 width = (INT64)rect.right - rect.left;
++	const INT64 height = (INT64)rect.bottom - rect.top;
++	if (width <= 0 || height <= 0 || width > 16384 || height > 16384)
++		return E_INVALIDARG;
++	EnterCriticalSection(&e->lock);
++	e->targetWidth = (UINT32)width;
++	e->targetHeight = (UINT32)height;
++	const HRESULT hr = present(e);
++	LeaveCriticalSection(&e->lock);
++	return FAILED(hr) ? hr : S_OK;
++}
++
++static const IWTSBitmapRendererCallbackVtbl callback_vtbl = {
++	.iunknown = WINPR_COM_IUNKNOWN_ENTRIES(TrVideoElement), .OnTargetSizeChanged = target_changed
++};
++
++static void element_free(wComBase* object)
++{
++	TrVideoElement* e = (TrVideoElement*)object;
++	free(e->source);
++	free(e->output);
++	free(e->mirrored);
++	sws_freeContext(e->converter);
++	DeleteCriticalSection(&e->lock);
++	free(e);
++}
++
++static void remove_renderer(TrVideoElement* e)
++{
++	if (!e->renderer)
++		return;
++	IWTSBitmapRenderer* renderer = e->renderer;
++	e->renderer = NULL;
++	(void)renderer->lpVtbl->RemoveMapping(renderer);
++	WINPR_COM_RELEASE(renderer);
++	e->targetWidth = e->targetHeight = 0;
++}
++
++tr_video_sink* tr_video_sink_new(rdpContext* context)
++{
++	if (!context || !freerdp_get_plugin_service_provider || !winpr_com_base_init ||
++	    !winpr_com_base_add_ref || !winpr_com_base_release || !winpr_com_base_query)
++		return NULL;
++	IWTSPluginServiceProvider* provider = freerdp_get_plugin_service_provider(context);
++	if (!provider)
++		return NULL;
++	wIUnknown* object = NULL;
++	HRESULT hr = provider->lpVtbl->GetService(provider, RDCLIENT_BITMAP_RENDER_SERVICE, &object);
++	WINPR_COM_RELEASE(provider);
++	if (FAILED(hr) || !object)
++		return NULL;
++	IWTSBitmapRenderService* service = NULL;
++	hr = WINPR_COM_QUERY_INTERFACE(object, &IID_IWTSBitmapRenderService, (void**)&service);
++	WINPR_COM_RELEASE(object);
++	if (FAILED(hr) || !service)
++		return NULL;
++	tr_video_sink* sink = calloc(1, sizeof(*sink));
++	if (sink)
++	{
++		InitializeCriticalSection(&sink->lock);
++		sink->service = service;
++	}
++	else
++		WINPR_COM_RELEASE(service);
++	return sink;
++}
++
++static TrVideoElement* acquire_element(tr_video_sink* sink, uint32_t window, BOOL create)
++{
++	EnterCriticalSection(&sink->lock);
++	size_t slot = TR_MAX_VIDEO;
++	for (size_t i = 0; i < TR_MAX_VIDEO; i++)
++	{
++		if (sink->elements[i] && sink->elements[i]->id == window)
++		{
++			slot = i;
++			break;
++		}
++		if (!sink->elements[i])
++			slot = i;
++	}
++	TrVideoElement* e = slot < TR_MAX_VIDEO ? sink->elements[slot] : NULL;
++	if (!e && create && slot < TR_MAX_VIDEO)
++	{
++		e = calloc(1, sizeof(*e));
++		if (e)
++		{
++			winpr_com_base_init(&e->com, "TeamsVideoElement", &callback_vtbl.iunknown,
++			                    element_free);
++			InitializeCriticalSection(&e->lock);
++			e->id = window;
++			sink->elements[slot] = e;
++		}
++	}
++	if (e)
++		WINPR_COM_ADDREF((IWTSBitmapRendererCallback*)e);
++	LeaveCriticalSection(&sink->lock);
++	return e;
++}
++
++void tr_video_sink_control(tr_video_sink* sink, uint32_t window, const tr_video_state* state)
++{
++	TrVideoElement* e = acquire_element(sink, window, state != NULL);
++	if (!e)
++		return;
++	EnterCriticalSection(&e->lock);
++	if (e->closed)
++		goto out;
++	if (!state)
++	{
++		e->closed = TRUE;
++		remove_renderer(e);
++		EnterCriticalSection(&sink->lock);
++		for (size_t i = 0; i < TR_MAX_VIDEO; i++)
++		{
++			if (sink->elements[i] == e)
++			{
++				sink->elements[i] = NULL;
++				WINPR_COM_RELEASE((IWTSBitmapRendererCallback*)e);
++				break;
++			}
++		}
++		LeaveCriticalSection(&sink->lock);
++		goto out;
++	}
++	if (!state->visible || !state->use_mapping || e->state.mapping_id != state->mapping_id)
++		remove_renderer(e);
++	e->state = *state;
++	if (state->visible && state->use_mapping && !e->renderer)
++		(void)sink->service->lpVtbl->GetMappedRenderer(
++		    sink->service, state->mapping_id, (IWTSBitmapRendererCallback*)e, &e->renderer);
++	(void)present(e);
++out:
++	LeaveCriticalSection(&e->lock);
++	WINPR_COM_RELEASE((IWTSBitmapRendererCallback*)e);
++}
++
++void tr_video_sink_frame(tr_video_sink* sink, uint32_t window, uint32_t width, uint32_t height,
++                         const uint8_t* y, const uint8_t* u, const uint8_t* v)
++{
++	if (!width || !height || width > TR_MAX_FRAME || height > TR_MAX_FRAME || !y || !u || !v)
++		return;
++	TrVideoElement* e = acquire_element(sink, window, FALSE);
++	if (!e)
++		return;
++	EnterCriticalSection(&e->lock);
++	if (!e->closed)
++	{
++		const BYTE* planes[4] = { y, u, v, NULL };
++		const int strides[4] = { (int)width, (int)((width + 1) / 2), (int)((width + 1) / 2), 0 };
++		e->converter = sws_getCachedContext(e->converter, width, height, AV_PIX_FMT_YUV420P, width,
++		                                    height, AV_PIX_FMT_BGRA, SWS_POINT, NULL, NULL, NULL);
++		BYTE* output[4] = { NULL };
++		const int output_stride[4] = { (int)(width * 4), 0, 0, 0 };
++		if (e->converter && reserve(&e->source, &e->sourceCapacity, (size_t)width * height * 4) &&
++		    (output[0] = e->source) &&
++		    sws_scale(e->converter, planes, strides, 0, height, output, output_stride) ==
++		        (int)height)
++		{
++			e->width = width;
++			e->height = height;
++			(void)present(e);
++		}
++	}
++	LeaveCriticalSection(&e->lock);
++	WINPR_COM_RELEASE((IWTSBitmapRendererCallback*)e);
++}
++
++void tr_video_sink_free(tr_video_sink* sink)
++{
++	if (!sink)
++		return;
++	for (size_t i = 0; i < TR_MAX_VIDEO; i++)
++		if (sink->elements[i])
++			tr_video_sink_control(sink, sink->elements[i]->id, NULL);
++	WINPR_COM_RELEASE(sink->service);
++	DeleteCriticalSection(&sink->lock);
++	free(sink);
++}
+diff --git a/shim/video.h b/shim/video.h
+new file mode 100644
+index 0000000..5b8ac2e
+--- /dev/null
++++ b/shim/video.h
+@@ -0,0 +1,12 @@
++#pragma once
++
++#include <freerdp/freerdp.h>
++#include "tr_core.h"
++
++typedef struct tr_video_sink tr_video_sink;
++
++tr_video_sink* tr_video_sink_new(rdpContext* context);
++void tr_video_sink_free(tr_video_sink* sink);
++void tr_video_sink_control(tr_video_sink* sink, uint32_t window, const tr_video_state* state);
++void tr_video_sink_frame(tr_video_sink* sink, uint32_t window, uint32_t width, uint32_t height,
++                         const uint8_t* y, const uint8_t* u, const uint8_t* v);
+diff --git a/tests/shim_test.c b/tests/shim_test.c
+index b485545..495432e 100644
+--- a/tests/shim_test.c
++++ b/tests/shim_test.c
+@@ -15,15 +15,21 @@
+ #include <freerdp/freerdp.h>
+ #include <freerdp/settings.h>
+ #include <winpr/stream.h>
++#ifdef HAVE_FREERDP_WTS_SERVICES
++#include <freerdp/wts_services.h>
++#include <winpr/synch.h>
++#include <winpr/thread.h>
++#include "../shim/video.h"
++#endif
+ 
+-#define CHECK(cond)                                                              \
+-	do                                                                           \
+-	{                                                                            \
+-		if (!(cond))                                                             \
+-		{                                                                        \
++#define CHECK(cond)                                                                  \
++	do                                                                               \
++	{                                                                                \
++		if (!(cond))                                                                 \
++		{                                                                            \
+ 			fprintf(stderr, "%s:%d: check failed: %s\n", __FILE__, __LINE__, #cond); \
+-			exit(1);                                                             \
+-		}                                                                        \
++			exit(1);                                                                 \
++		}                                                                            \
+ 	} while (0)
+ 
+ #define MAX_LISTENERS 4
+@@ -76,6 +82,208 @@ static UINT mock_create_listener(IWTSVirtualChannelManager* mgr, const char* nam
+ 
+ static IWTSPlugin* registered;
+ static rdpSettings* settings;
++static rdpContext* context;
++
++#ifdef HAVE_FREERDP_WTS_SERVICES
++typedef struct
++{
++	wComBase com;
++	IWTSBitmapRendererCallback* callback;
++	BOOL removed;
++} MockRenderer;
++
++typedef struct
++{
++	wComBase com;
++} MockRenderService;
++
++static MockRenderService render_service;
++static CRITICAL_SECTION render_lock;
++static MockRenderer* latest_renderer;
++static int active_renderers, delivered_frames;
++static UINT64 last_mapping;
++static DWORD rendered_width, rendered_height;
++static BYTE rendered[256];
++
++WINPR_COM_IUNKNOWN_THUNKS(MockRenderer, &IID_IWTSBitmapRenderer)
++WINPR_COM_IUNKNOWN_THUNKS(MockRenderService, &IID_IWTSBitmapRenderService)
++
++static HRESULT WINPR_COM_CALL mock_render(IWTSBitmapRenderer* self, GUID format, DWORD width,
++                                          DWORD height, LONG stride, DWORD size, BYTE* pixels)
++{
++	(void)self;
++	const GUID bgra = { 0 };
++	CHECK(winpr_com_guid_equal(&format, &bgra));
++	CHECK(stride == (LONG)(width * 4));
++	CHECK(size == width * height * 4 && size <= sizeof(rendered));
++	EnterCriticalSection(&render_lock);
++	memcpy(rendered, pixels, size);
++	rendered_width = width;
++	rendered_height = height;
++	delivered_frames++;
++	LeaveCriticalSection(&render_lock);
++	return S_OK;
++}
++
++static HRESULT WINPR_COM_CALL mock_statistics(IWTSBitmapRenderer* self,
++                                              BITMAP_RENDERER_STATISTICS* statistics)
++{
++	(void)self;
++	memset(statistics, 0, sizeof(*statistics));
++	return S_OK;
++}
++
++static HRESULT WINPR_COM_CALL mock_remove(IWTSBitmapRenderer* self)
++{
++	MockRenderer* r = (MockRenderer*)self;
++	EnterCriticalSection(&render_lock);
++	if (!r->removed)
++		active_renderers--;
++	r->removed = TRUE;
++	LeaveCriticalSection(&render_lock);
++	return S_OK;
++}
++
++static void renderer_free(wComBase* object)
++{
++	MockRenderer* r = (MockRenderer*)object;
++	(void)mock_remove((IWTSBitmapRenderer*)r);
++	WINPR_COM_RELEASE(r->callback);
++	free(r);
++}
++
++static const IWTSBitmapRendererVtbl renderer_vtbl = { .iunknown =
++                                                          WINPR_COM_IUNKNOWN_ENTRIES(MockRenderer),
++                                                      .Render = mock_render,
++                                                      .GetRendererStatistics = mock_statistics,
++                                                      .RemoveMapping = mock_remove };
++
++static HRESULT WINPR_COM_CALL mock_get_renderer(IWTSBitmapRenderService* self, UINT64 mapping,
++                                                IWTSBitmapRendererCallback* callback,
++                                                IWTSBitmapRenderer** renderer)
++{
++	(void)self;
++	MockRenderer* r = calloc(1, sizeof(*r));
++	CHECK(r);
++	winpr_com_base_init(&r->com, "MockRenderer", &renderer_vtbl.iunknown, renderer_free);
++	r->callback = callback;
++	WINPR_COM_ADDREF(callback);
++	*renderer = (IWTSBitmapRenderer*)r;
++	EnterCriticalSection(&render_lock);
++	latest_renderer = r;
++	last_mapping = mapping;
++	active_renderers++;
++	LeaveCriticalSection(&render_lock);
++	return S_OK;
++}
++
++static const IWTSBitmapRenderServiceVtbl render_service_vtbl = {
++	.iunknown = WINPR_COM_IUNKNOWN_ENTRIES(MockRenderService),
++	.GetMappedRenderer = mock_get_renderer
++};
++
++static void service_free(wComBase* object)
++{
++	(void)object;
++}
++
++static void test_video_sink(void)
++{
++	tr_video_sink* sink = tr_video_sink_new(context);
++	CHECK(sink);
++	tr_video_state state = {
++		.mapping_id = UINT64_C(9223415772510227732), .use_mapping = 1, .visible = 1, .fit = 1
++	};
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(active_renderers == 1 && last_mapping == state.mapping_id);
++	const BYTE y[] = { 16, 235 }, uv[] = { 128 };
++	tr_video_sink_frame(sink, 55, 2, 1, y, uv, uv);
++	CHECK(delivered_frames == 1 && rendered_width == 2 && rendered_height == 1);
++	CHECK(rendered[0] < 8 && rendered[4] > 245 && rendered[3] == 255);
++	state.mirror = 1;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(rendered[0] > 245 && rendered[4] < 8);
++	state.mirror = 0;
++	tr_video_sink_control(sink, 55, &state);
++	IWTSBitmapRendererCallback* cb = latest_renderer->callback;
++	const WTS_RECT target = { 10, 20, 12, 23 };
++	CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, target)));
++	CHECK(rendered_width == 2 && rendered_height == 3);
++	CHECK(rendered[0] == 0 && rendered[12] > 245 && rendered[16] == 0);
++	state.fit = 0;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(rendered[4] > 245 && rendered[20] > 245);
++	state.fit = 3;
++	tr_video_sink_control(sink, 55, &state);
++	const WTS_RECT larger = { 0, 0, 4, 3 };
++	CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, larger)));
++	CHECK(rendered_width == 4 && rendered_height == 3);
++	CHECK(rendered[0] == 0 && rendered[24] > 245 && rendered[28] == 0);
++	state.visible = 0;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(active_renderers == 0);
++	const int hidden_frames = delivered_frames;
++	tr_video_sink_frame(sink, 55, 2, 1, y, uv, uv);
++	CHECK(delivered_frames == hidden_frames);
++	state.visible = 1;
++	state.mapping_id++;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(active_renderers == 1 && delivered_frames > hidden_frames);
++	CHECK(last_mapping == state.mapping_id);
++	tr_video_sink_control(sink, 55, NULL);
++	CHECK(active_renderers == 0);
++	tr_video_sink_free(sink);
++}
++
++typedef struct
++{
++	tr_video_sink* sink;
++	uint32_t window;
++	BOOL frames_only;
++} VideoWorker;
++
++static DWORD WINAPI video_worker(LPVOID arg)
++{
++	VideoWorker* worker = arg;
++	const tr_video_state state = {
++		.mapping_id = worker->window, .use_mapping = 1, .visible = 1, .fit = 1
++	};
++	const BYTE y[] = { 16, 235 }, uv[] = { 128 };
++	for (size_t i = 0; i < 250; i++)
++	{
++		if (!worker->frames_only)
++			tr_video_sink_control(worker->sink, worker->window, &state);
++		tr_video_sink_frame(worker->sink, worker->window, 2, 1, y, uv, uv);
++		if (!worker->frames_only)
++			tr_video_sink_control(worker->sink, worker->window, NULL);
++	}
++	return 0;
++}
++
++static void test_parallel_video_sinks(void)
++{
++	tr_video_sink* sink = tr_video_sink_new(context);
++	CHECK(sink);
++	VideoWorker workers[] = { { sink, 55, FALSE }, { sink, 66, FALSE }, { sink, 55, TRUE } };
++	HANDLE threads[3] = { 0 };
++	for (size_t i = 0; i < ARRAYSIZE(threads); i++)
++	{
++		threads[i] = CreateThread(NULL, 0, video_worker, &workers[i], 0, NULL);
++		CHECK(threads[i]);
++	}
++	CHECK(WaitForMultipleObjects(ARRAYSIZE(threads), threads, TRUE, 30000) == WAIT_OBJECT_0);
++	for (size_t i = 0; i < ARRAYSIZE(threads); i++)
++		CloseHandle(threads[i]);
++	CHECK(active_renderers == 0);
++	tr_video_sink_free(sink);
++}
++#endif
++
++static rdpContext* ep_context(IDRDYNVC_ENTRY_POINTS* ep)
++{
++	(void)ep;
++	return context;
++}
+ 
+ static UINT ep_register(IDRDYNVC_ENTRY_POINTS* ep, const char* name, IWTSPlugin* p)
+ {
+@@ -121,8 +329,8 @@ static IWTSVirtualChannelCallback* connect_channel(const char* name, MockChannel
+ 	{
+ 		if (strcmp(listeners[i].name, name) == 0)
+ 		{
+-			CHECK(listeners[i].cb->OnNewChannelConnection(listeners[i].cb, &m->iface, NULL, &accept, &cb) ==
+-			      CHANNEL_RC_OK);
++			CHECK(listeners[i].cb->OnNewChannelConnection(listeners[i].cb, &m->iface, NULL, &accept,
++			                                              &cb) == CHANNEL_RC_OK);
+ 			CHECK(accept && cb);
+ 			return cb;
+ 		}
+@@ -143,18 +351,43 @@ static void send_message(IWTSVirtualChannelCallback* cb, const char* text, size_
+ 
+ int main(int argc, char** argv)
+ {
+-	CHECK(argc == 2);
+-	void* lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+-	if (!lib)
++	CHECK(argc == 2 || argc == 3);
++	const BOOL video_only = argc == 2 && strcmp(argv[1], "--video-only") == 0;
++	const BOOL embedded = video_only || (argc == 3 && strcmp(argv[2], "--embedded") == 0);
++	void* lib = video_only ? NULL : dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
++	if (!video_only && !lib)
+ 	{
+ 		fprintf(stderr, "dlopen: %s\n", dlerror());
+ 		return 1;
+ 	}
+-	PDVC_PLUGIN_ENTRY entry = (PDVC_PLUGIN_ENTRY)dlsym(lib, "DVCPluginEntry");
+-	CHECK(entry);
++	PDVC_PLUGIN_ENTRY entry = video_only ? NULL : (PDVC_PLUGIN_ENTRY)dlsym(lib, "DVCPluginEntry");
++	CHECK(video_only || entry);
+ 
+-	settings = freerdp_settings_new(0);
+-	CHECK(settings);
++	freerdp* instance = freerdp_new();
++	CHECK(instance && freerdp_context_new(instance));
++	context = instance->context;
++	settings = context->settings;
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	if (embedded)
++	{
++		InitializeCriticalSection(&render_lock);
++		winpr_com_base_init(&render_service.com, "MockRenderService", &render_service_vtbl.iunknown,
++		                    service_free);
++		context->bitmapRenderService = (IWTSBitmapRenderService*)&render_service;
++		test_video_sink();
++		test_parallel_video_sinks();
++	}
++	if (video_only)
++	{
++		WINPR_COM_RELEASE(context->bitmapRenderService);
++		context->bitmapRenderService = NULL;
++		DeleteCriticalSection(&render_lock);
++		freerdp_context_free(instance);
++		freerdp_free(instance);
++		puts("video bridge: ok");
++		return 0;
++	}
++#endif
+ 	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, 1600));
+ 	CHECK(freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, 900));
+ 
+@@ -162,6 +395,7 @@ int main(int argc, char** argv)
+ 	ep.RegisterPlugin = ep_register;
+ 	ep.GetPlugin = ep_get_plugin;
+ 	ep.GetRdpSettings = ep_settings;
++	ep.GetRdpContext = ep_context;
+ 	CHECK(entry(&ep) == CHANNEL_RC_OK);
+ 	CHECK(registered);
+ 
+@@ -187,7 +421,8 @@ int main(int argc, char** argv)
+ 	MockChannel web;
+ 	IWTSVirtualChannelCallback* web_cb = connect_channel("com.microsoft.rdc.dvc.webrtc.1", &web);
+ 	const char req[] = "{\"rpcObjectType\":\"RDWebRTCRedirector\",\"rpcName\":\"setVersionInfo\","
+-	                   "\"version\":{\"shim\":\"1.1.2602.23001\"},\"session\":{\"remoteApp\":false},\"features\":{}}";
++	                   "\"version\":{\"shim\":\"1.1.2602.23001\"},\"session\":{\"remoteApp\":false}"
++	                   ",\"features\":{}}";
+ 	send_message(web_cb, req, sizeof(req)); /* includes the NUL */
+ 	wait_for_writes(&web, 1);
+ 	CHECK(web.written[0][web.written_len[0] - 1] == '\0');
+@@ -195,13 +430,16 @@ int main(int argc, char** argv)
+ 	CHECK(strstr(web.written[0], "\"width\":1600") != NULL);
+ 	CHECK(strstr(web.written[0], "\"height\":900") != NULL);
+ 	CHECK(strstr(web.written[0], "\"rpcObjectId\"") == NULL);
++	CHECK(strstr(web.written[0], embedded ? "\"clipRectMode\":\"clipRegion\""
++	                                      : "\"clipRectMode\":\"disabled\"") != NULL);
+ 
+ 	/* The host opens several webrtc.1 connections at once; each is accepted and answered on its
+ 	 * own connection, and replies are not mixed up. */
+ 	MockChannel web2;
+ 	IWTSVirtualChannelCallback* web2_cb = connect_channel("com.microsoft.rdc.dvc.webrtc.1", &web2);
+-	const char call[] = "{\"rpcObjectType\":\"RTCPeerConnection\",\"rpcName\":\"addTrack\",\"rpcObjectId\":2,"
+-	                    "\"rpcCallId\":9,\"rpcArgs\":[{\"trackRpcObjectId\":7}]}";
++	const char call[] =
++	    "{\"rpcObjectType\":\"RTCPeerConnection\",\"rpcName\":\"addTrack\",\"rpcObjectId\":2,"
++	    "\"rpcCallId\":9,\"rpcArgs\":[{\"trackRpcObjectId\":7}]}";
+ 	send_message(web2_cb, call, sizeof(call));
+ 	wait_for_writes(&web2, 1);
+ 	CHECK(strstr(web2.written[0], "\"rpcCallId\":9") != NULL);
+@@ -210,8 +448,9 @@ int main(int argc, char** argv)
+ 
+ 	/* A peer connection goes through the real media engine in this process, next to FreeRDP's own
+ 	 * OpenSSL: the reply carries libwebrtc's audio codecs and an offer comes back from it. */
+-	const char create[] = "{\"rpcObjectType\":\"RTCPeerConnection\",\"rpcName\":\"createPeerConnection\","
+-	                      "\"rpcObjectId\":3,\"rpcCallId\":10,\"rpcArgs\":[{\"sdpSemantics\":\"unified-plan\"},{}]}";
++	const char create[] =
++	    "{\"rpcObjectType\":\"RTCPeerConnection\",\"rpcName\":\"createPeerConnection\","
++	    "\"rpcObjectId\":3,\"rpcCallId\":10,\"rpcArgs\":[{\"sdpSemantics\":\"unified-plan\"},{}]}";
+ 	send_message(web2_cb, create, sizeof(create));
+ 	wait_for_writes(&web2, 2);
+ 	CHECK(strstr(web2.written[1], "\"rpcCallId\":10") != NULL);
+@@ -224,18 +463,54 @@ int main(int argc, char** argv)
+ 	CHECK(strstr(web2.written[2], "\"rpcCallId\":11") != NULL);
+ 	CHECK(strstr(web2.written[2], "\"type\":\"offer\"") != NULL);
+ 
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	if (embedded)
++	{
++		const char element[] =
++		    "{\"rpcObjectType\":\"MediaElement\",\"rpcObjectId\":55,"
++		    "\"rpcCallId\":12,\"rpcName\":\"createMediaElement\","
++		    "\"rpcArgs\":[\"video\",\"\",{\"left\":0,\"top\":0,\"right\":0,\"bottom\":0}]}";
++		send_message(web_cb, element, sizeof(element));
++		wait_for_writes(&web, 2);
++		CHECK(active_renderers == 0);
++		const char visibility[] = "{\"rpcObjectType\":\"MediaElement\",\"rpcObjectId\":55,"
++		                          "\"rpcCallId\":13,\"rpcName\":\"notifyVisibilityChanged\","
++		                          "\"rpcArgs\":[true,\"9223415772510227732\"]}";
++		send_message(web_cb, visibility, sizeof(visibility));
++		wait_for_writes(&web, 3);
++		CHECK(strstr(web.written[2], "\"hr\":0") != NULL);
++		CHECK(active_renderers == 1 && last_mapping == UINT64_C(9223415772510227732));
++		const char shutdown[] = "{\"rpcObjectType\":\"MediaElement\",\"rpcObjectId\":55,"
++		                        "\"rpcCallId\":14,\"rpcName\":\"shutdown\",\"rpcArgs\":[]}";
++		send_message(web_cb, shutdown, sizeof(shutdown));
++		wait_for_writes(&web, 4);
++		CHECK(active_renderers == 0);
++	}
++#endif
++
+ 	/* Close all; afterwards the channel can be accepted again. OnClose frees the callback. */
+ 	CHECK(web_cb->OnClose(web_cb) == CHANNEL_RC_OK);
+ 	CHECK(web2_cb->OnClose(web2_cb) == CHANNEL_RC_OK);
+ 	CHECK(cpc_cb->OnClose(cpc_cb) == CHANNEL_RC_OK);
+ 	MockChannel again;
+-	IWTSVirtualChannelCallback* again_cb = connect_channel("com.microsoft.rdc.dvc.webrtc.1", &again);
++	IWTSVirtualChannelCallback* again_cb =
++	    connect_channel("com.microsoft.rdc.dvc.webrtc.1", &again);
+ 	CHECK(again_cb->OnClose(again_cb) == CHANNEL_RC_OK);
+ 
+ 	CHECK(registered->Disconnected(registered, 0) == CHANNEL_RC_OK);
+ 	CHECK(registered->Terminated(registered) == CHANNEL_RC_OK); /* joins the dispatcher thread */
++#ifdef HAVE_FREERDP_WTS_SERVICES
++	CHECK(active_renderers == 0);
++	if (embedded)
++	{
++		WINPR_COM_RELEASE(context->bitmapRenderService);
++		context->bitmapRenderService = NULL;
++		DeleteCriticalSection(&render_lock);
++	}
++#endif
+ 
+-	freerdp_settings_free(settings);
++	freerdp_context_free(instance);
++	freerdp_free(instance);
+ 	dlclose(lib);
+ 	puts("shim_test: ok");
+ 	return 0;
+-- 
+2.56.1
+

@@ -1,0 +1,167 @@
+From 13dfd74b739da6bda70868a8b25007729ee79f58 Mon Sep 17 00:00:00 2001
+From: "Patrick W. Healy" <phealy@phealy.com>
+Date: Sat, 12 Dec 2026 09:05:53 -0600
+Subject: [PATCH] Preserve SDL wrapped text aspect ratio
+
+Scale wrapped text uniformly to the available widget bounds and add a software-renderer regression test for stretching and clipping.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ client/SDL/SDL3/CMakeLists.txt             |  8 +++
+ client/SDL/SDL3/dialogs/sdl_widget.cpp     | 19 ++---
+ client/SDL/SDL3/test/TestSDLWidgetText.cpp | 84 ++++++++++++++++++++++
+ 3 files changed, 97 insertions(+), 14 deletions(-)
+ create mode 100644 client/SDL/SDL3/test/TestSDLWidgetText.cpp
+
+diff --git a/client/SDL/SDL3/CMakeLists.txt b/client/SDL/SDL3/CMakeLists.txt
+index c026dbb00..2a64613b0 100644
+--- a/client/SDL/SDL3/CMakeLists.txt
++++ b/client/SDL/SDL3/CMakeLists.txt
+@@ -202,6 +202,14 @@ installwithrpath(TARGETS ${MODULE_NAME} DESTINATION ${CMAKE_INSTALL_BINDIR} COMP
+ install_freerdp_desktop("${MODULE_NAME}" "${SDL_CLIENT_UUID}")
+ 
+ if(BUILD_TESTING_INTERNAL OR BUILD_TESTING)
++  find_package(SDL3_ttf REQUIRED)
++  add_executable(TestSDLWidgetText test/TestSDLWidgetText.cpp sdl_utils.cpp)
++  target_link_libraries(TestSDLWidgetText PRIVATE sdl3-dialogs freerdp-client freerdp SDL3_ttf::SDL3_ttf)
++  set_target_properties(TestSDLWidgetText PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
++  add_test(NAME TestSDLWidgetText COMMAND ${TESTING_OUTPUT_DIRECTORY}/TestSDLWidgetText)
++  set_tests_properties(TestSDLWidgetText PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy")
++  set_property(TARGET TestSDLWidgetText PROPERTY FOLDER "FreeRDP/Client/Test")
++
+   add_executable(TestSDLDisplayOffsets test/TestSDLDisplayOffsets.cpp)
+   target_link_libraries(TestSDLDisplayOffsets PRIVATE freerdp SDL3::Headers)
+   set_target_properties(TestSDLDisplayOffsets PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${TESTING_OUTPUT_DIRECTORY}")
+diff --git a/client/SDL/SDL3/dialogs/sdl_widget.cpp b/client/SDL/SDL3/dialogs/sdl_widget.cpp
+index 59f05765d..018d00c3e 100644
+--- a/client/SDL/SDL3/dialogs/sdl_widget.cpp
++++ b/client/SDL/SDL3/dialogs/sdl_widget.cpp
+@@ -151,13 +151,6 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text(const std::string& text, SDL
+ 	return texture;
+ }
+ 
+-static float scale(float dw, float dh)
+-{
+-	const auto scale = dh / dw;
+-	const auto dr = dh * scale;
+-	return dr;
+-}
+-
+ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& text,
+                                                             SDL_Color fgcolor, SDL_FRect& src,
+                                                             SDL_FRect& dst) const
+@@ -185,16 +178,14 @@ std::shared_ptr<SDL_Texture> SdlWidget::render_text_wrapped(const std::string& t
+ 		return nullptr;
+ 	}
+ 
+-	/* Do some magic:
+-	 * - Add padding before and after text
+-	 * - if text is too long only show the last elements
+-	 * - if text is too short only update used space
+-	 */
+ 	dst = _rect;
+ 	dst.x += hpadding;
+ 	dst.w -= 2 * hpadding;
+-	auto dh = scale(src.w, src.h);
+-	dst.h = std::min<float>(dh, dst.h);
++	if ((dst.w <= 0) || (dst.h <= 0))
++		return nullptr;
++	const auto factor = std::min(dst.w / src.w, dst.h / src.h);
++	dst.w = src.w * factor;
++	dst.h = src.h * factor;
+ 
+ 	return texture;
+ }
+diff --git a/client/SDL/SDL3/test/TestSDLWidgetText.cpp b/client/SDL/SDL3/test/TestSDLWidgetText.cpp
+new file mode 100644
+index 000000000..56346eb63
+--- /dev/null
++++ b/client/SDL/SDL3/test/TestSDLWidgetText.cpp
+@@ -0,0 +1,84 @@
++/**
++ * FreeRDP: A Remote Desktop Protocol Implementation
++ * SDL wrapped-text rendering tests
++ *
++ * Copyright 2026 FreeRDP contributors
++ *
++ * Licensed under the Apache License, Version 2.0 (the "License");
++ * you may not use this file except in compliance with the License.
++ * You may obtain a copy of the License at
++ *
++ *     http://www.apache.org/licenses/LICENSE-2.0
++ *
++ * Unless required by applicable law or agreed to in writing, software
++ * distributed under the License is distributed on an "AS IS" BASIS,
++ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++ * See the License for the specific language governing permissions and
++ * limitations under the License.
++ */
++
++#include "../dialogs/sdl_widget.hpp"
++
++#include <SDL3_ttf/SDL_ttf.h>
++
++#include <algorithm>
++#include <cmath>
++#include <cstdio>
++
++static SDL_Rect textBounds(std::shared_ptr<SDL_Renderer>& renderer, SDL_Surface* surface,
++                           float width)
++{
++	if (!SDL_SetRenderDrawColor(renderer.get(), 0, 0, 0, 255) || !SDL_RenderClear(renderer.get()))
++		return {};
++	SdlWidget widget(renderer, SDL_FRect{ 0, 0, width, 120 });
++	if (!widget.set_wrap(true, 600) || !widget.update_text("MMMM") ||
++	    !SDL_FlushRenderer(renderer.get()))
++		return {};
++	int left = surface->w, top = surface->h, right = -1, bottom = -1;
++	for (int y = 0; y < surface->h; y++)
++	{
++		const auto row = static_cast<const Uint8*>(surface->pixels) + y * surface->pitch;
++		for (int x = 0; x < surface->w; x++)
++		{
++			if (row[x * 4] > 160 && row[x * 4 + 1] > 160 && row[x * 4 + 2] > 160)
++			{
++				left = std::min(left, x);
++				top = std::min(top, y);
++				right = std::max(right, x);
++				bottom = std::max(bottom, y);
++			}
++		}
++	}
++	return right >= left ? SDL_Rect{ left, top, right - left + 1, bottom - top + 1 } : SDL_Rect{};
++}
++
++int main()
++{
++	if (!SDL_Init(SDL_INIT_VIDEO) || !TTF_Init())
++		return 1;
++	bool rc = false;
++	{
++		const auto surface = std::shared_ptr<SDL_Surface>(
++		    SDL_CreateSurface(600, 160, SDL_PIXELFORMAT_RGBA32), SDL_DestroySurface);
++		auto renderer = std::shared_ptr<SDL_Renderer>(
++		    surface ? SDL_CreateSoftwareRenderer(surface.get()) : nullptr, SDL_DestroyRenderer);
++		if (renderer)
++		{
++			const auto wide = textBounds(renderer, surface.get(), 500);
++			const auto narrow = textBounds(renderer, surface.get(), 300);
++			if (wide.h > 0 && narrow.h > 0)
++			{
++				const auto a = static_cast<float>(wide.w) / wide.h;
++				const auto b = static_cast<float>(narrow.w) / narrow.h;
++				rc = std::fabs(a - b) < 0.05f * std::max(a, b) && wide.y + wide.h <= 120 &&
++				     narrow.x + narrow.w <= 300;
++			}
++			if (!rc)
++				(void)fprintf(stderr, "Text was stretched or clipped: wide=%dx%d narrow=%dx%d\n",
++				              wide.w, wide.h, narrow.w, narrow.h);
++		}
++	}
++	TTF_Quit();
++	SDL_Quit();
++	return rc ? 0 : 1;
++}
+-- 
+2.56.1
+

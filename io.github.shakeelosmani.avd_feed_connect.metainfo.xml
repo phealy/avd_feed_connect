@@ -60,6 +60,13 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.14.2-phealy.0" date="2026-12-12" type="development">
+      <description>
+        <p>Patched build with pinned upstream FreeRDP and Teams redirection,
+        embedded video, runtime controls, and account-owned AAD auth-helper
+        integration.</p>
+      </description>
+    </release>
     <release version="0.14.2" date="2026-12-08">
       <description>
         <ul>

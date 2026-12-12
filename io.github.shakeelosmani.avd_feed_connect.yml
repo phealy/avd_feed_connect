@@ -7,7 +7,7 @@
 #     call FREEZES the whole session.
 #   * the camera-redirection channel (-DCHANNEL_RDPECAM_CLIENT=ON).
 #
-# Development build: FreeRDP, Teams redirection, and the app use sibling checkouts.
+# Dependency sources are pinned upstream commits plus the patch series below.
 app-id: io.github.shakeelosmani.avd_feed_connect
 runtime: org.gnome.Platform
 runtime-version: '51'
@@ -193,7 +193,7 @@ modules:
         url: https://github.com/uriparser/uriparser/releases/download/uriparser-1.0.3/uriparser-1.0.3.tar.xz
         sha256: a327e438e238d6c9093f1845acc44dec20d4264639a3de1f3caf0927bd852e3b
 
-  # ---- local FreeRDP master with upstream rendering services -----------
+  # ---- FreeRDP master with upstream rendering services -----------------
   - name: freerdp
     buildsystem: cmake-ninja
     builddir: true    # FreeRDP forbids in-source builds
@@ -211,7 +211,7 @@ modules:
       - -DWITH_URIPARSER=ON
       # No FreeRDP-side WebView: WITH_WEBVIEW=OFF makes /sec:aad print
       # "Browse to: <url>" and read the redirect URL from stdin. The app drives
-      # a private token-provider socket for silent session-host authentication.
+      # the AAD auth-helper for silent session-host authentication.
       # If interaction is required, the app drives the PTY and resolves the URL
       # using its own browser flow, without a second FreeRDP webview.
       - -DWITH_WEBVIEW=OFF
@@ -231,13 +231,16 @@ modules:
       - -DWINPR_UTILS_IMAGE_WEBP=ON
       - -DWINPR_UTILS_IMAGE_DIBv5=ON
     sources:
-      - type: dir
-        path: ../../FreeRDP/FreeRDP
-        skip:
-          - .git
-          - build
-        # Development branch based on upstream master, including the accepted
-        # IWTSBitmapRenderService API and SDL renderer (FreeRDP PR #14170).
+      - type: git
+        url: https://github.com/FreeRDP/FreeRDP.git
+        commit: b0347955f4a32dd17f0622cfb2021db4b4bb73c3
+      - type: patch
+        paths:
+          - patches/freerdp-0001-sdl-bitmap-row-bounds.patch
+          - patches/freerdp-0002-sdl-text-aspect-ratio.patch
+          - patches/freerdp-0003-sdl-mapped-renderer-clipping.patch
+          - patches/freerdp-0004-aad-auth-helper-token.patch
+          - patches/freerdp-0005-sdl-argb32-bitmaps.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
@@ -278,12 +281,16 @@ modules:
           install -Dm755 build/teams-redir-codec /app/lib/freerdp3/teams-redir-codec;
         fi
     sources:
-      - type: dir
-        path: ../../vchegwidden/freerdp-teams-redir
-        skip:
-          - .git
-          - build
-          - target
+      - type: git
+        url: https://github.com/vchegwidden/freerdp-teams-redir.git
+        commit: b16fe18ec2d477fe317d0df15ffbb0128299008a
+      - type: patch
+        paths:
+          - patches/teams-redir-0001-video-fairness-runtime.patch
+          - patches/teams-redir-0002-h264-receive-preference.patch
+          - patches/teams-redir-0003-freerdp-embedded-video.patch
+          - patches/teams-redir-0004-isolated-codec-workers.patch
+          - patches/teams-redir-0005-header-clip-exclusions.patch
 
   # ---- the app itself ----------------------------------------------------
   - name: avd-feed-connect
