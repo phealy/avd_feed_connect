@@ -9,15 +9,14 @@ def test_edge_detection_and_choices_use_requested_order(monkeypatch):
     installed = {
         "microsoft-edge-stable": "/bin/stable",
         "microsoft-edge-beta": "/bin/beta",
-        "microsoft-edge-canary": "/bin/canary",
         "microsoft-edge-dev": "/bin/dev",
     }
     monkeypatch.setattr(browser, "_flatpak_host_prefix", lambda: [])
     found = browser.discover_edge_variants(which=installed.get)
     assert list(found) == [
-        "edge-stable", "edge-beta", "edge-canary", "edge-dev"]
+        "edge-stable", "edge-beta", "edge-dev"]
     assert [choice.key for choice in browser.browser_choices(found)] == [
-        "edge-stable", "edge-beta", "edge-canary", "edge-dev",
+        "edge-stable", "edge-beta", "edge-dev",
         "webkit", "system"]
 
 
