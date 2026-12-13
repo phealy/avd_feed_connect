@@ -133,6 +133,13 @@ with its window. **Focus window** is a request to the window
 manager; on Hyprland it needs `misc:focus_on_activate = true`. Set
 `AVD_TRAY=0` to turn the tray off.
 
+## Known Teams preview issue
+
+With Teams optimization enabled, the Devices settings camera preview can overlap
+the Devices heading or small title-bar areas. This is a known cosmetic issue in
+the embedded video path; it does not prevent using the camera or making calls.
+No clipping fix is claimed.
+
 ## The bundled FreeRDP
 
 The Flatpak builds FreeRDP from upstream `master` with **camera redirection**

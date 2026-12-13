@@ -11,7 +11,9 @@ import pytest
 from avd_feed_connect.rdp.token_provider import MAX_MESSAGE, SessionTokenHelper
 
 
-HELPER = Path(__file__).resolve().parents[1] / "src" / "avd_feed_gui.py"
+HELPER = Path(os.environ.get(
+    "AVD_TEST_INSTALLED_HELPER",
+    Path(__file__).resolve().parents[1] / "src" / "avd_feed_gui.py"))
 
 
 @pytest.fixture

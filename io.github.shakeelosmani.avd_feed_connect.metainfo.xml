@@ -60,6 +60,25 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.14.2-phealy.3" date="2026-12-13" type="development">
+      <description>
+        <p>Remove temporary video diagnostics while preserving authentication
+        fixes. Teams Devices preview header overlap remains a known cosmetic
+        issue.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.2" date="2026-12-13" type="development">
+      <description>
+        <p>Restore authentication-helper execution and preserve the browser
+        callback configuration alongside the helper option.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.1" date="2026-12-12" type="development">
+      <description>
+        <p>Metadata-only diagnostics for intermittent camera preview and
+        mapped-video clipping. No media or signaling recording.</p>
+      </description>
+    </release>
     <release version="0.14.2-phealy.0" date="2026-12-12" type="development">
       <description>
         <p>Patched build with pinned upstream FreeRDP and Teams redirection,

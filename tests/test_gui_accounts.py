@@ -1535,7 +1535,9 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     fake = tmp_path / 'client'
     fake.write_text(
         '#!/usr/bin/python3\n'
-        'import json, os, socket\n'
+        'import json, os, socket, sys\n'
+        'print("azure-options=" + json.dumps([arg for arg in sys.argv[1:] '
+        'if arg.startswith("/azure:")]), flush=True)\n'
         'with socket.socket(socket.AF_UNIX) as s:\n'
         ' s.settimeout(3)\n'
         ' s.connect(os.environ["AVD_AAD_AUTH_SOCKET"])\n'
@@ -1565,6 +1567,34 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     app._launch(child, res, False, owner)
     drain()
     text = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    azure = json.loads(next(line.partition("azure-options=")[2]
+                            for line in text.splitlines() if line.startswith("azure-options=")))
+    assert len(azure) == 1
+    assert "avd-access:" in azure[0]
+    assert "auth-helper:" in azure[0]
+    if os.environ.get("AVD_TEST_FREERDP"):
+        import ctypes
+        library = ctypes.CDLL("libfreerdp-client3.so.3")
+        library.freerdp_settings_new.argtypes = [ctypes.c_uint32]
+        library.freerdp_settings_new.restype = ctypes.c_void_p
+        library.freerdp_settings_free.argtypes = [ctypes.c_void_p]
+        library.freerdp_settings_get_string.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        library.freerdp_settings_get_string.restype = ctypes.c_char_p
+        parse = library.freerdp_client_settings_parse_command_line
+        parse.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                          ctypes.POINTER(ctypes.c_char_p), ctypes.c_int]
+        parse.restype = ctypes.c_int
+        args = ["sdl-freerdp", "/v:example.invalid"] + azure
+        argv = (ctypes.c_char_p * len(args))(*(arg.encode() for arg in args))
+        settings = library.freerdp_settings_new(0)
+        assert settings
+        try:
+            assert parse(settings, len(args), argv, False) == 0
+            redirect = gui.config.azure_arg(scheme=True).split("avd-access:", 1)[1]
+            assert library.freerdp_settings_get_string(settings, 2023).decode() == redirect
+            assert library.freerdp_settings_get_string(settings, 2028).decode() == gui.__file__
+        finally:
+            library.freerdp_settings_free(settings)
     assert calls == [("host-scope", "connection-key")]
     assert ("silent-auth-ok" in text) == bool(token)
     assert bool(browser) == (token is None)

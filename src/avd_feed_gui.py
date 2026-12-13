@@ -111,7 +111,7 @@ from avd_feed_connect.auth.tokens import TokenStore  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
 APP_NAME = "AVD Feed + Connect Linux"
-APP_VERSION = "0.14.2-phealy.0"
+APP_VERSION = "0.14.2-phealy.3"
 # LOCAL_PROFILE_ID (the synthetic account for user-opened .rdp files, issue #17)
 # is imported from avd_feed_connect.accounts, its single source of truth.
 
@@ -2346,6 +2346,9 @@ class AvdApp(Gtk.Application):
         # so the prompt auto-captures (commercial default stays empty — the
         # seamless SSO webview — unless scheme_conn forces the browser path).
         az = config.azure_arg(scheme=scheme_conn)
+        if not nla and not session.local:
+            az = ",".join(part for part in (
+                az, "auth-helper:" + os.path.abspath(__file__)) if part)
         if az:
             argv.append(f"/azure:{az}")
         if session.client.upn:
@@ -2507,7 +2510,6 @@ class AvdApp(Gtk.Application):
                 if not nla and not session.local:
                     provider = SessionTokenHelper()
                     env["AVD_AAD_AUTH_SOCKET"] = provider.path
-                    argv.append("/azure:auth-helper:" + os.path.abspath(__file__))
                 proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True,
                                         close_fds=True)
