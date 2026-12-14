@@ -1,6 +1,8 @@
 import threading
 import time
 
+import pytest
+
 from avd_feed_connect.gui.session import AccountSession
 from avd_feed_connect.accounts import ProfileRegistry
 from avd_feed_connect.auth.tokens import TokenStore
@@ -137,3 +139,114 @@ def test_session_host_refresh_rejects_a_different_account(tmp_path, monkeypatch)
     })
     assert owner.acquire_session_token("scope", "key", lambda: True) is None
     assert owner.client.load_token_record()["refresh_token"] == "old"
+
+
+@pytest.mark.parametrize("first_error", [False, True])
+@pytest.mark.parametrize("rotate", [False, True])
+def test_session_token_retries_after_forced_app_refresh(
+        tmp_path, monkeypatch, first_error, rotate):
+    owner = session(tmp_path, monkeypatch)
+    owner.token, owner.deadline = "cached-feed", time.monotonic() + 3600
+    owner.client.save_refresh_token("old")
+    calls = []
+
+    def host(rt, scope, key):
+        calls.append(("host", rt, scope, key))
+        if len(calls) == 1:
+            if first_error:
+                raise OSError("Temporary failure")
+            return None
+        return {"access_token": "host-token", "refresh_token": "final"}
+
+    def feed(rt):
+        calls.append(("feed", rt))
+        tok = {"access_token": "fresh-feed", "expires_in": 3600}
+        if rotate:
+            tok["refresh_token"] = "rotated"
+        return tok
+
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", host)
+    monkeypatch.setattr(owner.client.oauth, "_refresh", feed)
+    assert owner.acquire_session_token("scope", "key", lambda: True) == "host-token"
+    assert calls == [
+        ("host", "old", "scope", "key"), ("feed", "old"),
+        ("host", "rotated" if rotate else "old", "scope", "key")]
+    assert owner.token == "fresh-feed"
+    assert owner.deadline > time.monotonic() + 3500
+    assert owner.client.load_token_record()["refresh_token"] == "final"
+
+
+@pytest.mark.parametrize("feed_ok", [False, True])
+def test_session_token_refresh_chain_is_bounded_before_direct_fallback(
+        tmp_path, monkeypatch, feed_ok):
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    calls = []
+
+    def host(*args):
+        calls.append("host")
+        return None
+
+    def feed(rt):
+        calls.append("feed")
+        return {"access_token": "feed"} if feed_ok else None
+
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", host)
+    monkeypatch.setattr(owner.client.oauth, "_refresh", feed)
+    assert owner.acquire_session_token("scope", "key", lambda: True) is None
+    assert calls == (["host", "feed", "host"] if feed_ok else ["host", "feed"])
+
+
+@pytest.mark.parametrize("signout", [False, True])
+def test_session_token_does_not_retry_after_cancelled_app_refresh(
+        tmp_path, monkeypatch, signout):
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    active = [True]
+    calls = []
+
+    def host(*args):
+        calls.append(args)
+        return None
+
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", host)
+
+    def feed(rt):
+        if signout:
+            owner.close()
+        else:
+            active[0] = False
+        return {"access_token": "feed", "refresh_token": "rotated"}
+
+    monkeypatch.setattr(owner.client.oauth, "_refresh", feed)
+    assert owner.acquire_session_token("scope", "key", lambda: active[0]) is None
+    assert len(calls) == 1
+    record = owner.client.load_token_record()
+    if signout:
+        assert record is None
+    else:
+        assert record["refresh_token"] == "rotated"
+
+
+def test_session_token_app_refresh_rejects_a_different_account(tmp_path, monkeypatch):
+    import base64
+    import json
+    owner = session(tmp_path, monkeypatch)
+    owner.client.save_refresh_token("old")
+    calls = []
+
+    def host(*args):
+        calls.append(args)
+        return None
+
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"tid": "other", "oid": "other"}).encode()).decode()
+    monkeypatch.setattr(owner.client.oauth, "refresh_session_token", host)
+    monkeypatch.setattr(owner.client.oauth, "_refresh", lambda rt: {
+        "access_token": "wrong", "refresh_token": "wrong",
+        "id_token": "x." + payload + ".x",
+    })
+    assert owner.acquire_session_token("scope", "key", lambda: True) is None
+    assert len(calls) == 1
+    assert owner.client.load_token_record()["refresh_token"] == "old"
+    assert owner.token is None

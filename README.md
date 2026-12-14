@@ -81,6 +81,10 @@ current connection key, preserving rotated refresh tokens in the existing
 keyring-backed store. Session-host access tokens are not cached on disk,
 placed on the command line, or written to the session log.
 
+If that request fails, the launcher forces a silent refresh of the app's own
+credential, even if its access token has not expired, then retries the
+session-host request once using the refreshed credential.
+
 If silent acquisition is unavailable or Entra requires interaction (such as
 MFA, consent, or sign-in frequency), the normal browser flow remains available.
 This also applies when system-browser/scheme sign-in is enabled: those options
