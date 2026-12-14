@@ -73,6 +73,44 @@ def test_dynamic_display_settings_in_freerdp(tmp_path):
         library.freerdp_settings_free(settings)
 
 
+def test_selected_monitor_ids_parse_in_bundled_freerdp(tmp_path):
+    import ctypes
+    import os
+    import pytest
+
+    if not os.environ.get("AVD_TEST_FREERDP"):
+        pytest.skip("Set AVD_TEST_FREERDP=1 inside the bundled FreeRDP runtime")
+    library = ctypes.CDLL("libfreerdp-client3.so.3")
+    library.freerdp_settings_new.argtypes = [ctypes.c_uint32]
+    library.freerdp_settings_new.restype = ctypes.c_void_p
+    library.freerdp_settings_free.argtypes = [ctypes.c_void_p]
+    library.freerdp_settings_get_uint32.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    library.freerdp_settings_get_uint32.restype = ctypes.c_uint32
+    library.freerdp_settings_get_pointer_array.argtypes = [
+        ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t]
+    library.freerdp_settings_get_pointer_array.restype = ctypes.c_void_p
+    parse = library.freerdp_client_settings_parse_command_line
+    parse.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                      ctypes.POINTER(ctypes.c_char_p), ctypes.c_int]
+    parse.restype = ctypes.c_int
+    path = _rdp(tmp_path, "use multimon:i:0\n")
+    args = ["sdl-freerdp", path] + build_display_args(path, "", True, [41, 7])
+    argv = (ctypes.c_char_p * len(args))(*(arg.encode() for arg in args))
+    settings = library.freerdp_settings_new(0)
+    assert settings
+    try:
+        assert parse(settings, len(args), argv, False) == 0
+        assert library.freerdp_settings_get_uint32(settings, 394) == 2
+        assert [
+            ctypes.cast(
+                library.freerdp_settings_get_pointer_array(settings, 393, index),
+                ctypes.POINTER(ctypes.c_uint32)).contents.value
+            for index in range(2)
+        ] == [41, 7]
+    finally:
+        library.freerdp_settings_free(settings)
+
+
 def test_dynamic_resolution_clears_conflicting_feed_settings(tmp_path):
     path = _rdp(tmp_path, "smart sizing:i:1\nscreen mode id:i:2\nusername:s:u\n")
     set_rdp_dynamic_resolution(path)
@@ -109,6 +147,27 @@ def test_non_dynamic_display_preserves_smart_sizing(tmp_path):
     args = build_display_args(path, "/smart-sizing", True)
     assert args == ["/f", "/multimon", "/smart-sizing"]
     assert "smart sizing:i:1" in open(path).read().splitlines()
+
+
+def test_selected_monitors_use_real_ids_and_override_advanced_monitor_list(tmp_path):
+    path = _rdp(tmp_path, "use multimon:i:0\n")
+    args = build_display_args(path, "/monitors:0,1 /gfx", True, [41, 7])
+    assert args == ["/f", "/multimon", "/monitors:41,7", "/gfx"]
+    assert "use multimon:i:1" in open(path).read().splitlines()
+
+
+def test_single_selected_monitor_is_fullscreen_without_multimon(tmp_path):
+    path = _rdp(tmp_path, "use multimon:i:1\n")
+    assert build_display_args(path, "", False, [19]) == [
+        "/f", "-multimon", "/monitors:19"]
+    assert "use multimon:i:0" in open(path).read().splitlines()
+
+
+def test_dynamic_resolution_drops_selected_monitor_constraints(tmp_path):
+    path = _rdp(tmp_path, "use multimon:i:1\n")
+    assert build_display_args(
+        path, "/dynamic-resolution /monitors:2", True, [8, 9]) == [
+            "-multimon", "/dynamic-resolution"]
 
 
 def test_dynamic_flag_must_be_an_enabled_option(tmp_path):

@@ -1,0 +1,415 @@
+diff --git a/crates/ffi/src/lib.rs b/crates/ffi/src/lib.rs
+index 8079cc9..1e526dc 100644
+--- a/crates/ffi/src/lib.rs
++++ b/crates/ffi/src/lib.rs
+@@ -59,6 +59,11 @@ pub struct tr_video_state {
+     pub visible: u32,
+     pub mirror: u32,
+     pub fit: u32,
++    pub clip_enabled: u32,
++    pub clip_left: i32,
++    pub clip_top: i32,
++    pub clip_right: i32,
++    pub clip_bottom: i32,
+ }
+ 
+ type VideoState = Arc<Mutex<Option<tr_video_state>>>;
+@@ -89,6 +94,11 @@ impl CVideoSurface {
+                     visible: 1,
+                     mirror: 0,
+                     fit: 1,
++                    clip_enabled: 0,
++                    clip_left: 0,
++                    clip_top: 0,
++                    clip_right: 0,
++                    clip_bottom: 0,
+                 })))
+             })
+             .clone();
+@@ -105,6 +115,20 @@ impl CVideoSurface {
+ }
+ 
+ impl rpc::video::VideoSurface for CVideoSurface {
++    fn occlusion(&self, window: u32, rect: Option<[i32; 4]>) {
++        self.update(window, |state| {
++            state.clip_enabled = u32::from(rect.is_some());
++            if let Some([left, top, right, bottom]) = rect {
++                (
++                    state.clip_left,
++                    state.clip_top,
++                    state.clip_right,
++                    state.clip_bottom,
++                ) = (left, top, right, bottom);
++            }
++        });
++    }
++
+     fn geometry(&self, window: u32, rect: Option<[i32; 4]>, mapping: Option<u64>) {
+         self.update(window, |state| {
+             if let Some([left, top, right, bottom]) = rect {
+@@ -591,6 +615,7 @@ mod tests {
+         };
+         video.geometry(7, Some([-100, 0, 100, 100]), None);
+         video.geometry(7, None, Some(u64::MAX));
++        video.occlusion(7, Some([-100, 0, 100, 20]));
+         video.control(videoipc::Message::Visible {
+             window: 7,
+             visible: false,
+@@ -605,7 +630,29 @@ mod tests {
+             assert_eq!(last.left, -100);
+             assert_eq!(last.mapping_id, u64::MAX);
+             assert_eq!((last.use_mapping, last.visible, last.mirror), (1, 0, 1));
++            assert_eq!(last.clip_enabled, 1);
++            assert_eq!(
++                (
++                    last.clip_left,
++                    last.clip_top,
++                    last.clip_right,
++                    last.clip_bottom
++                ),
++                (-100, 0, 100, 20)
++            );
+         }
++        video.occlusion(7, None);
++        assert_eq!(
++            calls
++                .lock()
++                .unwrap()
++                .states
++                .last()
++                .unwrap()
++                .unwrap()
++                .clip_enabled,
++            0
++        );
+         let frame = media::VideoFrame {
+             width: 2,
+             height: 2,
+diff --git a/crates/rpc/src/core.rs b/crates/rpc/src/core.rs
+index 15a9a37..fc815bc 100644
+--- a/crates/rpc/src/core.rs
++++ b/crates/rpc/src/core.rs
+@@ -427,6 +427,11 @@ impl State {
+                 }
+                 self.notify.handle(self.devices.as_ref(), &req)
+             }
++            redirector::OBJECT_TYPE
++                if self.config.embedded_video && req.name == "notifyClipRectChanged" =>
++            {
++                Some(self.pcs.clip_rect_changed(conn, &req))
++            }
+             redirector::OBJECT_TYPE => {
+                 redirector::handle(&self.config, &self.session, self.devices.as_ref(), &req)
+             }
+diff --git a/crates/rpc/src/media_objects.rs b/crates/rpc/src/media_objects.rs
+index 11ba82e..729f885 100644
+--- a/crates/rpc/src/media_objects.rs
++++ b/crates/rpc/src/media_objects.rs
+@@ -62,6 +62,34 @@ fn ok(req: &RpcRequest, note: impl Into<String>) -> Outcome {
+ }
+ 
+ impl PeerConnections {
++    pub(crate) fn clip_rect_changed(
++        &mut self,
++        conn: crate::host::ConnId,
++        req: &RpcRequest,
++    ) -> Outcome {
++        let rect = match req.args_array().first().and_then(Value::as_bool) {
++            Some(false) => None,
++            Some(true) => {
++                let Some(rect) = req.args_array().get(1).and_then(parse_video_rect) else {
++                    return failure(req, hresult::E_INVALIDARG, "invalid clip rectangle");
++                };
++                Some(rect)
++            }
++            None => return failure(req, hresult::E_INVALIDARG, "invalid clip visibility"),
++        };
++        if let Some(rect) = rect {
++            self.clip_rects.insert(conn, rect);
++        } else {
++            self.clip_rects.remove(&conn);
++        }
++        for (&id, element) in &self.elements {
++            if element.conn == conn && element.kind == Kind::Video {
++                self.surface.occlusion(id as u32, rect);
++            }
++        }
++        ok(req, "application clip exclusion updated")
++    }
++
+     /// `None` for methods not handled here.
+     pub fn handle_object(
+         &mut self,
+@@ -373,6 +401,9 @@ impl PeerConnections {
+         if kind == Kind::Video {
+             let rect = req.args_array().get(2).and_then(parse_video_rect);
+             self.surface.geometry(id as u32, rect, None);
++            if let Some(rect) = self.clip_rects.get(&conn) {
++                self.surface.occlusion(id as u32, Some(*rect));
++            }
+         }
+         ok(req, format!("MediaElement {id} {}", req.args))
+     }
+@@ -983,6 +1014,73 @@ mod tests {
+         assert!(parse_video_rect(&json!({"left":0,"top":0,"right":5})).is_none());
+     }
+ 
++    #[test]
++    fn header_clipping_is_connection_scoped_and_inherited_by_new_video() {
++        use std::sync::Mutex;
++        #[derive(Default)]
++        struct Sink(Mutex<Vec<(u32, Option<[i32; 4]>)>>);
++        impl crate::video::VideoSurface for Sink {
++            fn occlusion(&self, window: u32, rect: Option<[i32; 4]>) {
++                self.0.lock().unwrap().push((window, rect));
++            }
++            fn frame(&self, _: u32, _: &media::VideoFrame) {}
++            fn control(&self, _: videoipc::Message) {}
++        }
++        let sink = Arc::new(Sink::default());
++        let mut r = rig();
++        r.0.surface = sink.clone();
++        let request = |args: &str| {
++            proto::envelope::parse_request(&format!(
++                r#"{{"rpcObjectType":"RDWebRTCRedirector","rpcName":"notifyClipRectChanged","rpcArgs":{args}}}"#
++            )).unwrap()
++        };
++        let header = [0, 32, 1507, 92];
++        r.0.clip_rect_changed(
++            1,
++            &request(r#"[true,{"left":0,"top":32,"right":1507,"bottom":92}]"#),
++        );
++        call(
++            &mut r,
++            "MediaElement",
++            7,
++            "createMediaElement",
++            r#"["video",""]"#,
++        );
++        assert_eq!(*sink.0.lock().unwrap(), vec![(7, Some(header))]);
++        r.0.elements.get_mut(&7).unwrap().conn = 2;
++        call(
++            &mut r,
++            "MediaElement",
++            8,
++            "createMediaElement",
++            r#"["video",""]"#,
++        );
++        r.0.clip_rect_changed(1, &request("[false]"));
++        assert_eq!(sink.0.lock().unwrap().last(), Some(&(8, None)));
++        let count = sink.0.lock().unwrap().len();
++        for invalid in [
++            r#"[true,{"left":10,"top":32,"right":0,"bottom":92}]"#,
++            r#"[true,{"left":0,"top":32,"right":4294967296,"bottom":92}]"#,
++            r#"["true",{}]"#,
++        ] {
++            r.0.clip_rect_changed(1, &request(invalid));
++        }
++        assert_eq!(sink.0.lock().unwrap().len(), count);
++        r.0.clip_rect_changed(
++            1,
++            &request(r#"[true,{"left":0,"top":32,"right":1507,"bottom":92}]"#),
++        );
++        r.0.conn_closed(1);
++        call(
++            &mut r,
++            "MediaElement",
++            9,
++            "createMediaElement",
++            r#"["video",""]"#,
++        );
++        assert_eq!(sink.0.lock().unwrap().last(), Some(&(8, Some(header))));
++    }
++
+     #[test]
+     fn visibility_forwards_the_full_geometry_mapping_token() {
+         use std::sync::Mutex;
+diff --git a/crates/rpc/src/peerconnection.rs b/crates/rpc/src/peerconnection.rs
+index 5e18cc1..e0b7233 100644
+--- a/crates/rpc/src/peerconnection.rs
++++ b/crates/rpc/src/peerconnection.rs
+@@ -132,6 +132,7 @@ pub struct PeerConnections {
+     pub(crate) local_streams: HashMap<u64, LocalStream>,
+     pub(crate) local_tracks: HashMap<u64, LocalTrack>,
+     pub(crate) elements: HashMap<u64, Element>,
++    pub(crate) clip_rects: HashMap<ConnId, [i32; 4]>,
+     /// Remote tracks and the streams they belong to, by the ids this side allocated.
+     pub(crate) remote_tracks: HashMap<u64, Arc<dyn Track>>,
+     pub(crate) remote_streams: HashMap<u64, Vec<u64>>,
+@@ -165,6 +166,7 @@ impl PeerConnections {
+             local_streams: HashMap::new(),
+             local_tracks: HashMap::new(),
+             elements: HashMap::new(),
++            clip_rects: HashMap::new(),
+             remote_tracks: HashMap::new(),
+             remote_streams: HashMap::new(),
+             screen_tracks: Default::default(),
+@@ -204,6 +206,7 @@ impl PeerConnections {
+ 
+     /// The connection is gone: so are its calls.
+     pub fn conn_closed(&mut self, conn: ConnId) {
++        self.clip_rects.remove(&conn);
+         let ids: Vec<u64> = self
+             .pcs
+             .iter()
+diff --git a/crates/rpc/src/redirector.rs b/crates/rpc/src/redirector.rs
+index 3c78166..32197d8 100644
+--- a/crates/rpc/src/redirector.rs
++++ b/crates/rpc/src/redirector.rs
+@@ -42,12 +42,6 @@ pub fn handle(
+ ) -> Option<Outcome> {
+     match req.name.as_str() {
+         "setVersionInfo" => Some(set_version_info(config, session, devices, req)),
+-        // Per-element placement and occlusion come from MS-RDPEGT mappings. This is
+-        // redirector-wide metadata, not the destination rectangle of a video tile.
+-        "notifyClipRectChanged" if config.embedded_video => Some(Outcome {
+-            replies: envelope::ok_empty(req).into_iter().collect(),
+-            note: Some("redirector clip notification; using per-element geometry mappings".into()),
+-        }),
+         // `rtcSession` is not in the Windows add-in; the unknown-method reply it gets from the core
+         // is what the shipped client sends (`msrdc-reply-structures.md` §3a). Its arguments are
+         // logged by the core.
+diff --git a/crates/rpc/src/video.rs b/crates/rpc/src/video.rs
+index b3c8d1e..ed4b21d 100644
+--- a/crates/rpc/src/video.rs
++++ b/crates/rpc/src/video.rs
+@@ -18,6 +18,8 @@ use videoipc::{MAGIC, Message};
+ /// Receives what the video elements show. Called from engine threads, so it must not block.
+ pub trait VideoSurface: Send + Sync {
+     fn geometry(&self, _window: u32, _rect: Option<[i32; 4]>, _mapping: Option<u64>) {}
++    /// An application UI rectangle that must remain above this video.
++    fn occlusion(&self, _window: u32, _rect: Option<[i32; 4]>) {}
+     /// The newest picture of a window. A picture that has not been shown when the next arrives is
+     /// dropped.
+     fn frame(&self, window: u32, frame: &VideoFrame);
+diff --git a/shim/video.c b/shim/video.c
+index a23db6c..78aeea7 100644
+--- a/shim/video.c
++++ b/shim/video.c
+@@ -27,6 +27,7 @@ typedef struct
+ 	IWTSBitmapRenderer* renderer;
+ 	struct SwsContext* converter;
+ 	UINT32 width, height, targetWidth, targetHeight;
++	INT32 targetLeft, targetTop;
+ 	BYTE* source;
+ 	BYTE* output;
+ 	BYTE* mirrored;
+@@ -54,10 +55,14 @@ static BOOL reserve(BYTE** buffer, size_t* capacity, size_t size)
+ 
+ /* The upstream service accepts BGRA, not I420, fit or mirroring metadata. Prepare only
+  * the element's bitmap here; FreeRDP owns placement, clipping and presentation. */
++static void remove_renderer(TrVideoElement* e);
++
+ static HRESULT present(TrVideoElement* e)
+ {
+ 	if (e->closed || !e->renderer || !e->width || !e->height)
+ 		return S_FALSE;
++	if (e->state.clip_enabled && (!e->targetWidth || !e->targetHeight))
++		return S_FALSE;
+ 	UINT32 width = e->targetWidth ? e->targetWidth : e->width;
+ 	UINT32 height = e->targetHeight ? e->targetHeight : e->height;
+ 	if (width > TR_MAX_FRAME || height > TR_MAX_FRAME)
+@@ -125,8 +130,34 @@ static HRESULT present(TrVideoElement* e)
+ 		pixels = e->mirrored;
+ 	}
+ 	const GUID bgra = { 0 };
+-	return e->renderer->lpVtbl->Render(e->renderer, bgra, width, height, width * 4, (DWORD)size,
+-	                                   pixels);
++	/* Media Foundation ARGB32: BGRA byte order with meaningful alpha. */
++	const GUID argb = {
++		0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
++	};
++	/* Keep geometry-dependent frames marked when the exclusion is outside this target too. */
++	const BOOL alpha = e->state.clip_enabled;
++	if (e->state.clip_enabled)
++	{
++		const INT64 l = MAX(0, MIN(e->targetWidth, (INT64)e->state.clip_left - e->targetLeft));
++		const INT64 t = MAX(0, MIN(e->targetHeight, (INT64)e->state.clip_top - e->targetTop));
++		const INT64 r = MAX(0, MIN(e->targetWidth, (INT64)e->state.clip_right - e->targetLeft));
++		const INT64 b = MAX(0, MIN(e->targetHeight, (INT64)e->state.clip_bottom - e->targetTop));
++		if (r > l && b > t)
++		{
++			const UINT32 left = (UINT32)(l * width / e->targetWidth);
++			const UINT32 top = (UINT32)(t * height / e->targetHeight);
++			const UINT32 right = (UINT32)((r * width + e->targetWidth - 1) / e->targetWidth);
++			const UINT32 bottom = (UINT32)((b * height + e->targetHeight - 1) / e->targetHeight);
++			for (UINT32 row = top; row < bottom; row++)
++				for (UINT32 col = left; col < right; col++)
++					pixels[((size_t)row * width + col) * 4 + 3] = 0;
++		}
++	}
++	const HRESULT hr = e->renderer->lpVtbl->Render(e->renderer, alpha ? argb : bgra, width, height,
++	                                               width * 4, (DWORD)size, pixels);
++	if (alpha && FAILED(hr))
++		remove_renderer(e);
++	return hr;
+ }
+ 
+ WINPR_COM_IUNKNOWN_THUNKS(TrVideoElement, &IID_IWTSBitmapRendererCallback)
+@@ -141,6 +172,8 @@ static HRESULT WINPR_COM_CALL target_changed(IWTSBitmapRendererCallback* self, W
+ 	EnterCriticalSection(&e->lock);
+ 	e->targetWidth = (UINT32)width;
+ 	e->targetHeight = (UINT32)height;
++	e->targetLeft = rect.left;
++	e->targetTop = rect.top;
+ 	const HRESULT hr = present(e);
+ 	LeaveCriticalSection(&e->lock);
+ 	return FAILED(hr) ? hr : S_OK;
+diff --git a/tests/shim_test.c b/tests/shim_test.c
+index 495432e..18d54ca 100644
+--- a/tests/shim_test.c
++++ b/tests/shim_test.c
+@@ -104,6 +104,7 @@ static int active_renderers, delivered_frames;
+ static UINT64 last_mapping;
+ static DWORD rendered_width, rendered_height;
+ static BYTE rendered[256];
++static BOOL rendered_alpha;
+ 
+ WINPR_COM_IUNKNOWN_THUNKS(MockRenderer, &IID_IWTSBitmapRenderer)
+ WINPR_COM_IUNKNOWN_THUNKS(MockRenderService, &IID_IWTSBitmapRenderService)
+@@ -113,11 +114,15 @@ static HRESULT WINPR_COM_CALL mock_render(IWTSBitmapRenderer* self, GUID format,
+ {
+ 	(void)self;
+ 	const GUID bgra = { 0 };
+-	CHECK(winpr_com_guid_equal(&format, &bgra));
++	const GUID argb = {
++		0x00000015, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
++	};
++	CHECK(winpr_com_guid_equal(&format, &bgra) || winpr_com_guid_equal(&format, &argb));
+ 	CHECK(stride == (LONG)(width * 4));
+ 	CHECK(size == width * height * 4 && size <= sizeof(rendered));
+ 	EnterCriticalSection(&render_lock);
+ 	memcpy(rendered, pixels, size);
++	rendered_alpha = winpr_com_guid_equal(&format, &argb);
+ 	rendered_width = width;
+ 	rendered_height = height;
+ 	delivered_frames++;
+@@ -219,6 +224,28 @@ static void test_video_sink(void)
+ 	CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, larger)));
+ 	CHECK(rendered_width == 4 && rendered_height == 3);
+ 	CHECK(rendered[0] == 0 && rendered[24] > 245 && rendered[28] == 0);
++	state.clip_enabled = 1;
++	state.clip_left = -10;
++	state.clip_top = 0;
++	state.clip_right = 10;
++	state.clip_bottom = 1;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(rendered_alpha && rendered[3] == 0 && rendered[19] == 255);
++	state.mirror = 1;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(rendered_alpha && rendered[3] == 0 && rendered[19] == 255);
++	const WTS_RECT shifted = { 20, 30, 24, 33 };
++	CHECK(SUCCEEDED(cb->lpVtbl->OnTargetSizeChanged(cb, shifted)));
++	CHECK(rendered_alpha && rendered[3] == 255);
++	state.clip_left = 20;
++	state.clip_top = 30;
++	state.clip_right = 24;
++	state.clip_bottom = 33;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(rendered_alpha && rendered[3] == 0 && rendered[47] == 0);
++	state.clip_enabled = 0;
++	tr_video_sink_control(sink, 55, &state);
++	CHECK(!rendered_alpha && rendered[3] == 255 && rendered[47] == 255);
+ 	state.visible = 0;
+ 	tr_video_sink_control(sink, 55, &state);
+ 	CHECK(active_renderers == 0);

@@ -96,17 +96,32 @@ sign-in and shared-connection paths. Removing an account invalidates its launche
 
 FreeRDP's `/sec:aad` needs a fresh, proof-of-possession session-host token at
 connect time, separate from the workspace/gateway access token. The bundled
-client first requests it from the launcher over a private inherited socket.
+client first requests it using the optional `acquire_token` capability of
+FreeRDP's existing `/azure:auth-helper` protocol. A small helper process relays
+the protocol over a private, per-connection Unix socket to the running launcher.
 The launcher uses the selected account's cached refresh token and FreeRDP's
 current connection key, preserving rotated refresh tokens in the existing
 keyring-backed store. Session-host access tokens are not cached on disk,
 placed on the command line, or written to the session log.
+
+If that request fails, the launcher forces a silent refresh of the app's own
+credential, even if its access token has not expired, then retries the
+session-host request once using the refreshed credential.
 
 If silent acquisition is unavailable or Entra requires interaction (such as
 MFA, consent, or sign-in frequency), the normal browser flow remains available.
 This also applies when system-browser/scheme sign-in is enabled: those options
 choose the interactive fallback, not whether silent acquisition is attempted.
 Older/unmodified FreeRDP clients retain their existing browser behavior.
+
+The Flatpak also builds FreeRDP with `WITH_SSO_MIB=ON` and bundles the
+`sso-mib` client library, not Microsoft's Identity Broker service. The host
+broker is optional. Launcher connections keep their explicitly configured
+auth-helper and selected account; native broker authentication is available
+when running the bundled FreeRDP without that helper. Broker availability,
+account selection, tenant policy, and device compliance remain host concerns.
+The library uses the broker's internal D-Bus interface; this is not a
+Microsoft-supported MSAL integration.
 
 For the embedded-browser fallback, rather than let
 FreeRDP open its **own** second browser window for that, this app builds
@@ -156,7 +171,22 @@ with its window. **Focus window** is a request to the window
 manager; on Hyprland it needs `misc:focus_on_activate = true`. Set
 `AVD_TRAY=0` to turn the tray off.
 
+## Known Teams preview issue
+
+With Teams optimization enabled, the Devices settings camera preview can overlap
+the Devices heading or small title-bar areas. This is a known cosmetic issue in
+the embedded video path; it does not prevent using the camera or making calls.
+No clipping fix is claimed.
+
 ## The bundled FreeRDP
+
+This local integration pins upstream FreeRDP at
+`ac8fe2557f6bab98eaee322d0e53a2eff718779b` through the fork and applies the
+approved feature aggregate, a separate optional diagnostic overlay, and the
+rebased upstream-app reconnect fix. Superseded native patch copies are not
+reapplied. Cairo support is enabled for mapped-video scaling. The Teams patch
+assembly reproduces the reviewed codec-worker branch exactly; the manifest
+records every source pin and patch in application order.
 
 The Flatpak builds FreeRDP from upstream `master` with **camera redirection**
 (`CHANNEL_RDPECAM_CLIENT`) enabled, plus microphone and multi-monitor.
@@ -278,13 +308,13 @@ override it, the easiest way is right inside the app.
 #### In-app settings (no terminal, remembered per workspace)
 
 - **Per workspace:** right-click a workspace tile → set its **Display scale**,
-  **Monitors** (single / all / automatic), **Server certificate**, **Session
+  **Monitors** (single / all / selected / automatic), **Server certificate**, **Session
   authentication**, **Shared folder**, **Client shortcuts**, and any **Advanced
   flags** — plus, on a **RemoteApp** tile only, **Open RemoteApp as**. These are
   remembered per resource, so a RemoteApp and a full Desktop can differ.
 - **Defaults for everything:** the **Settings (gear) menu → Default settings…** sets the
   fallback used by any workspace left on "Automatic", plus the account-wide
-  **Sign-in browser** identity.
+  **Sign-in browser** and embedded **Sign in user-agent** identity.
 
 Precedence is: a workspace's own setting → your Default settings → automatic
 detection. (Environment variables, below, override even these — for scripting.)
@@ -294,6 +324,12 @@ TCP connection establishment and RDP activation. This gives slow initial
 RemoteApp sessions time to start; a warmed session may connect much faster.
 Set `/timeout:<milliseconds>` in Advanced flags to override the GUI default.
 You can still cancel a connection rather than wait for the deadline.
+
+**Selected monitors.** Pick **Monitors → Selected monitors** to choose screens
+from a diagram of the current physical arrangement. The app uses FreeRDP's real
+SDL monitor IDs rather than GTK's enumeration order. Selections are cached by
+connector/name, effective geometry/orientation, and arrangement, so laptop-only and
+docked layouts retain separate choices and reconnect safely if SDL IDs change.
 
 **Server certificate (verify / don't verify).** By default the app **verifies
 the session host's certificate**, pinning it on first connect (FreeRDP's
@@ -333,6 +369,39 @@ intact so AVD can broker the host. It applies to that one RemoteApp tile only, i
 
 (Scripting override: `AVD_REMOTEAPP=desktop`.)
 
+**RemoteApp resizing and tray icons.** RemoteApp desktop sizing covers all local
+monitors in native display pixels rather than Wayland logical dimensions,
+regardless of the monitor selection used for full-desktop connections.
+Automatic display scaling retains fractional values such as 150%.
+Custom SDL resize
+handles have been removed; window resizing uses the existing RemoteApp path.
+On KDE, Meta (Windows key) plus right-button drag anywhere inside the window
+resizes it when the standard KWin mouse binding is enabled.
+Windows RemoteApp notification icons are exported to the desktop's
+StatusNotifier tray host (KDE, Waybar, or GNOME with an AppIndicator extension).
+Click and right-click events are forwarded to Windows, not a local Teams
+process. Teams' Windows settings still control whether closing or minimizing
+keeps it running in the tray. A server that does not send notification-icon
+orders, or a desktop without a tray host, cannot show those icons.
+Tray activation uses the desktop's Wayland activation token when supplied.
+Notification icons also fill missing window icons, without replacing an
+explicit Windows window icon. On desktops supporting layer-shell and logical
+output metadata (including KDE), tray menus are anchored near the clicked icon
+and clamped to its output, independently of their Windows input coordinates.
+These menus use on-demand focus, not an exclusive keyboard grab. Other Wayland
+desktops retain the standalone borderless, unanchored fallback.
+
+RemoteApp taskbar icons retain the Windows application icon with an AVD Feed +
+Connect badge in the lower-right corner. Notification tray icons are unchanged.
+Redirected camera and meeting video is composed into its owning RemoteApp
+window, rather than the hidden full-desktop window, with the supplied visibility
+regions and transparency preserved.
+
+**Live-testing limitation.** Native-pixel sizing, minimize/restore, tray-menu
+display, taskbar identity, shared connections and resizing have passed live
+Teams RemoteApp testing. RemoteApp video and badged icons need live confirmation.
+The `.10` menu placement and `.11` all-monitor coverage changes still need
+live confirmation; automated regressions are not an end-to-end guarantee.
 Closing the launcher now hides it while
 sessions are running or connecting, even without opting into close-to-tray.
 Reopening the launcher shows it again; explicit **Quit** still exits.
@@ -369,13 +438,28 @@ shortcuts → Disabled** to pass every key through. The choice is written to
 FreeRDP's own `~/.config/freerdp/sdl-freerdp.json` (`SDL_KeyModMask`) on each
 connect; **Automatic** leaves that file untouched.
 
-**Sign-in browser (if your organization blocks Linux at sign-in).** Some
+**Sign-in browser.** Default settings lists installed Microsoft Edge variants
+first (stable, beta, then dev), followed by the embedded WebKitGTK window and
+the system browser. Edge opens the authorization page in app mode with a
+dedicated persistent profile stored beside the app settings, so its passkeys and
+sign-in state can be reused without sharing or closing your normal Edge windows.
+Both native packages and Flatpak installations are detected; native packages
+take precedence for the same channel, then user Flatpaks before system Flatpaks.
+Flatpak Edge receives access only to its dedicated sign-in profile. The window
+starts at 520x640 (subject to Edge's minimum size), like the embedded webview.
+The profile remembers permission to open `ms-appx-web` callbacks only from the
+selected Microsoft sign-in authority, without allowing arbitrary sites or apps.
+The app owns that app-mode process and closes it when authentication finishes or
+is cancelled. If a previously selected Edge variant is no longer installed, the
+app says so and uses the first available choice until you select a replacement.
+
+**Sign in user-agent (if your organization blocks Linux at sign-in).** Some
 tenants have a Conditional Access policy that only lets you sign in from a
 **Windows device** or **Microsoft Edge**, and it decides that from the browser
 identity (User-Agent) the sign-in sends. The built-in sign-in window is Linux
 WebKit, so such a tenant blocks it — the same wall you hit in a web browser
 until you install a "User-Agent switcher" extension. This setting is that
-switch, built in: in **⋯ menu → Default settings…** set **Sign-in browser** to
+switch, built in: select the embedded WebKitGTK browser, then set **Sign in user-agent** to
 **Microsoft Edge on Windows** (or **Google Chrome on Windows**) and every
 sign-in window presents that identity instead, which is enough to satisfy those
 policies. **Custom…** lets you paste any User-Agent string verbatim.
@@ -444,16 +528,16 @@ built-in sign-in window is Linux WebKit, which has no PKCS#11 bridge and so
 certificate-based auth (CBA) fails before the card is ever read. Sign in through
 your **real browser** instead, which already talks to the reader: on the sign-in
 screen click **Sign in with a browser instead** (under the main button). The app
-opens your system browser, you authenticate with the card there, and it captures
-the result on a local redirect; this also covers the connection-time sign-in, so
-a CAC/PIV sign-in works end to end.
+opens the system browser; alternatively select an Edge app-mode browser in
+Default settings and use the main sign-in button. You authenticate with the card
+there, and the app captures the result on a local redirect; this also covers the
+connection-time sign-in, so a CAC/PIV sign-in works end to end.
 
-The choice is **sticky and account-wide** — once on, every sign-in and re-auth
-uses the browser, because a tenant that needs a card needs it every time. To turn
-it back off (say, on a commercial account that doesn't need it), **⋯ menu →
-Default settings…** and uncheck **Use the system browser to sign in**; sign-in
-then returns to the built-in window. `AVD_BROWSER_SIGNIN=1`/`0` forces it on or
-off for scripting.
+The choice is **sticky and account-wide** — every sign-in and re-auth uses the
+selected browser. To return to the built-in window, choose **WebKitGTK 6.0
+(embedded window)** under **⋯ menu → Default settings… → Sign-in browser**.
+`AVD_BROWSER_SIGNIN=1`/`0` still forces the system browser or embedded window
+for scripting.
 
 How the browser hands the result back depends on the cloud. On **commercial**
 it uses a loopback redirect (`http://localhost:…`) and the browser lands on a
@@ -563,11 +647,15 @@ Both methods write the same setting.
 | `AVD_SDL_FREERDP` | Path to the `sdl-freerdp` binary (defaults to the bundled one). |
 | `AVD_TRAY` | `0`/`off` disables the tray icon (closing the window then always quits). |
 | `AVD_CLOUD` | Target a Microsoft sovereign cloud: `usgov` (Azure Government), `china` (21Vianet), or `commercial` (default). Switches the feed, sign-in, and token endpoints for the whole app as one set. |
-| `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
+| `AVD_BROWSER_SIGNIN` | Force the **System browser** (`1`/`on`) or embedded **WebKitGTK** (`0`/`off`), overriding the saved **Sign-in browser** selector. Needed for smart card / certificate (CBA) tenants. |
 | `AVD_SCHEME_SIGNIN` | On **sovereign clouds** both the *feed* and the *connection-time* sign-in already capture via the broker-redirect OS handler with no copy/paste; this flag is not needed there. `1`/`on` forces that same no-paste capture on **commercial** (both legs) — useful if a firewall blocks the loopback port, or to test the chain. For the connection leg the app hands FreeRDP the token it already holds (skipping the gateway prompt) and auto-catches the session-host redirect. |
 
-Connections are launched over X11/XWayland (`GDK_BACKEND=x11`) because FreeRDP's
-SDL client is unstable on native Wayland; this is automatic.
+On Wayland sessions, connections use native Wayland by default. **Display
+backend** in Default connection settings can select XWayland instead. With
+**Automatic (match monitors)**, native Wayland uses the detected monitor count;
+XWayland retains the primary-display-only fallback for the legacy multi-monitor
+rendering issue (#66). **All monitors** overrides that fallback. X11 sessions
+continue using X11, and the separate unsafe-layout safeguard still applies.
 
 ## Signing in — and why you might be asked again
 

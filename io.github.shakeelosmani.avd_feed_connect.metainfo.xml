@@ -60,6 +60,13 @@
   <content_rating type="oars-1.1"/>
 
   <releases>
+    <release version="0.14.5-phealy.21" date="2026-12-14" type="development">
+      <description>
+        <p>Refresh the upstream app and native sources while preserving the local
+        integration features. Enable optional host identity broker support with
+        launcher account-helper priority and Cairo-backed mapped-video scaling.</p>
+      </description>
+    </release>
     <release version="0.14.5" date="2026-12-12">
       <description>
         <ul>
@@ -86,6 +93,166 @@
           <li>The Client shortcuts note now names the shortcut that actually
           applies, including custom and disabled shortcuts.</li>
         </ul>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.20" date="2026-12-14" type="development">
+      <description>
+        <p>Allow desktop resources to create pinnable launchers, even before
+        connecting. Give each desktop an account-and-resource-scoped native
+        window identity matching its launcher instead of the main app icon.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.19" date="2026-12-14" type="development">
+      <description>
+        <p>Reserve extra space between tray submenu labels and the
+        desktop-drawn submenu arrows.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.18" date="2026-12-14" type="development">
+      <description>
+        <p>Add resource right-click menus with connection actions and settings,
+        and move RemoteApp shortcut creation there. Retire old tray item IDs
+        and refresh menus when opened to avoid stale active connections and
+        duplicate cached actions.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.17" date="2026-12-14" type="development">
+      <description>
+        <p>Add an Active connections tray submenu for connected applications
+        and desktops, with activation, disconnect and RemoteApp launcher
+        creation actions that retain their account ownership.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.16" date="2026-12-14" type="development">
+      <description>
+        <p>Use explicit host-side icon paths for RemoteApp launchers so
+        application menus and pinned taskbar entries do not depend on
+        icon-theme cache refreshes.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.15" date="2026-12-14" type="development">
+      <description>
+        <p>Show the browser-tab closing hint only for system-browser sign-ins.
+        Managed Edge app windows retain a brief signed-in notification and
+        their existing automatic cleanup.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.14" date="2026-12-13" type="development">
+      <description>
+        <p>Create source-scoped RemoteApp launchers with explicit running-window
+        selection and confirmation, and match pinned icons to native windows.</p>
+        <p>Show connection phases, reopen apps in existing sessions, and avoid
+        repainting unrelated RemoteApps for each redirected video frame.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.13" date="2026-12-13" type="development">
+      <description>
+        <p>Compose redirected camera and meeting video into its owning RemoteApp
+        window, preserving clipping, transparency and late window creation.</p>
+        <p>Badge RemoteApp taskbar icons with the AVD Feed + Connect logo while
+        retaining each application's original icon.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.12" date="2026-12-13" type="development">
+      <description>
+        <p>Launch additional RemoteApps through the existing connection for the
+        same account and host pool, instead of displacing its earlier connection.
+        Display and device settings are shared, and Disconnect ends all apps on
+        that connection. A rejected or cancelled additional launch does not
+        terminate the applications already running.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.11" date="2026-12-13" type="development">
+      <description>
+        <p>Restore the connection spinner animation after hiding and reopening it
+        on GTK 4.24. Automatic desktop scaling now retains fractional display
+        scales such as 150 percent instead of rounding up to 200 percent.
+        RemoteApp virtual desktops cover all local monitors, independently of
+        full-desktop monitor selection. Existing resizing behavior is unchanged.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.10" date="2026-12-13" type="development">
+      <description>
+        <p>Convert Plasma native-pixel tray clicks to Wayland logical coordinates.
+        Keep ownerless tray submenus attached to the relocated parent menu,
+        flip them at output edges, and preserve remote input coordinates.</p>
+        <p>Resizing is unchanged; KDE's existing Meta plus right-drag gesture
+        avoids grabbing narrow window edges without custom SDL resize handles.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.9" date="2026-12-13" type="development">
+      <description>
+        <p>Remove the custom SDL resize handles and restore original resize-band
+        behavior, retaining the native-pixel desktop sizing fix.</p>
+        <p>Preserve the custom Wayland surface role during renderer creation to
+        prevent a fatal role conflict when showing tray context menus.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.8" date="2026-12-13" type="development">
+      <description>
+        <p>Size single-display RemoteApp desktops using native display pixels
+        and refresh stale monitor definitions. Preserve ordinary windowed
+        desktop sizing.</p>
+        <p>Fix initial surface ID zero and restored same-surface graphics
+        remapping. Add numeric-only frame-availability diagnostics for the
+        unresolved tray-menu issue; live behavior still requires validation.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.7" date="2026-12-13" type="development">
+      <description>
+        <p>Keep active sessions running when the launcher window closes, while
+        explicit Quit still exits. Namespace RemoteApp identities for sandboxed
+        Wayland windows and redraw cached content after restoration.</p>
+        <p>Temporary numeric-only diagnostics investigate unresolved RemoteApp
+        resizing and tray-menu behavior. Live interaction fixes remain unverified.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.6" date="2026-12-13" type="development">
+      <description>
+        <p>Report logical RemoteApp resizing and compositor-constrained shrinking
+        to Windows. Use desktop activation tokens to raise tray-owned windows,
+        anchor tray menus on compatible Wayland desktops, and use notification
+        icons when Windows has not supplied a window icon.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.5" date="2026-12-13" type="development">
+      <description>
+        <p>Add local Wayland RemoteApp resize grips and forward Windows
+        notification icons and activation events to the Linux system tray.
+        Application close and minimize behavior remains controlled by Windows.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.4" date="2026-12-13" type="development">
+      <description>
+        <p>Allow up to 300 seconds for connection and RDP activation so slow
+        initial RemoteApp sessions have time to start. Explicit advanced
+        timeout options remain available.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.3" date="2026-12-13" type="development">
+      <description>
+        <p>Remove temporary video diagnostics while preserving authentication
+        fixes. Teams Devices preview header overlap remains a known cosmetic
+        issue.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.2" date="2026-12-13" type="development">
+      <description>
+        <p>Restore authentication-helper execution and preserve the browser
+        callback configuration alongside the helper option.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.1" date="2026-12-12" type="development">
+      <description>
+        <p>Metadata-only diagnostics for intermittent camera preview and
+        mapped-video clipping. No media or signaling recording.</p>
+      </description>
+    </release>
+    <release version="0.14.2-phealy.0" date="2026-12-12" type="development">
+      <description>
+        <p>Patched build with pinned upstream FreeRDP and Teams redirection,
+        embedded video, runtime controls, and account-owned AAD auth-helper
+        integration.</p>
       </description>
     </release>
     <release version="0.14.2" date="2026-12-08">

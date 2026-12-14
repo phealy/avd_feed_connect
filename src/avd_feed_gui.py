@@ -107,11 +107,15 @@ from avd_feed_connect.gui.tray import TrayIcon  # noqa: E402
 
 from avd_feed_connect.accounts import (  # noqa: E402
     ProfileRegistry, profile_dir, claims_from_token, LOCAL_PROFILE_ID)
+from avd_feed_connect.auth.browser import (  # noqa: E402
+    EDGE_VARIANTS, SIGNIN_BROWSER_KEY, SYSTEM_BROWSER, WEBKIT_BROWSER,
+    BrowserProfileInUse, BrowserUnavailable, EdgeBrowserManager,
+    migrate_browser_preference)
 from avd_feed_connect.auth.tokens import TokenStore  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
 APP_NAME = "AVD Feed + Connect Linux"
-APP_VERSION = "0.14.5"
+APP_VERSION = "0.14.5-phealy.21"
 # LOCAL_PROFILE_ID (the synthetic account for user-opened .rdp files, issue #17)
 # is imported from avd_feed_connect.accounts, its single source of truth.
 
@@ -183,9 +187,20 @@ class AvdApp(Gtk.Application):
         self._workspace_expanded = {}  # (account id, workspace name) → bool
         self._tiles = []            # GTK4 FlowBox has no get_children(); track ours
         self._signout_item = None
-        self._scale = 1             # client display scale factor (1 or 2 = HiDPI)
+        self._scale = 1             # client display scale, including fractional HiDPI
         self._n_monitors = 1        # how many monitors the compositor reports
+        self._gdk_monitor_metadata = []
+        self._monitor_model = None
         self._settings = storage.load_settings()   # application-wide defaults and appearance
+        self._edge_browser = EdgeBrowserManager(
+            os.path.dirname(storage.SETTINGS_FILE))
+        selected_browser, unavailable_browser, browser_changed = \
+            migrate_browser_preference(
+                self._settings, self._edge_browser.discovered)
+        self._signin_browser_effective = selected_browser
+        self._signin_browser_unavailable = unavailable_browser
+        if browser_changed:
+            storage.save_settings(self._settings)
         if "_teams_redir_vaapi" in self._settings:
             legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
             for key in ("_teams_redir_hw_encode", "_teams_redir_hw_decode"):
@@ -194,7 +209,7 @@ class AvdApp(Gtk.Application):
         self.view_mode = "all" if self._settings.get("_account_view") == "all" else "account"
         configure(self._settings.get("_language", "system"))
         self._signin_dlg = None      # the open sign-in window, if any
-        self._pending_scheme = None  # (state, cb) awaiting an ms-appx-web redirect
+        self._pending_scheme = None  # (state, cb, browser) awaiting an ms-appx-web redirect
         self._conn_scheme_waiters = []  # connection-time AAD prompts awaiting a scheme redirect
         self._toast_box = None        # transient bottom-centre notice (see _toast)
         self._toast_label = None
@@ -204,6 +219,10 @@ class AvdApp(Gtk.Application):
         self._sessions = {}           # (account id, resource id) → connection state
         self._tray_toggles = []       # settings-menu tray options (need a tray host)
         self._start_hidden_source = 0  # timeout giving up on "start in the tray"
+
+    def do_shutdown(self):
+        self._edge_browser.close()
+        super().do_shutdown()
 
     def _set_language(self, preference):
         self._changing_language = True
@@ -292,7 +311,8 @@ class AvdApp(Gtk.Application):
             if self.win:
                 self.win.present()
             self._toast(tr("Signed in. You can close the browser tab that's "
-                           "still loading."))
+                           "still loading.") if waiter["browser"] == SYSTEM_BROWSER
+                        else tr("Signed in"))
             GLib.idle_add(waiter["finish"], uri)
             return True
         return False
@@ -304,7 +324,7 @@ class AvdApp(Gtk.Application):
         pending = self._pending_scheme
         if not pending:
             return False
-        want_state, cb = pending
+        want_state, cb, browser = pending
         try:
             qs = urllib.parse.parse_qs(urllib.parse.urlparse(uri).query)
         except Exception:
@@ -314,15 +334,12 @@ class AvdApp(Gtk.Application):
         if qs.get("state", [None])[0] != want_state:
             return False
         self._pending_scheme = None
-        # The OS routed this redirect to us while the browser was in front, and
-        # the browser tab is now stuck spinning (a custom scheme has no landing
-        # page). Pull our window back to the front and, once the feed is up,
-        # float a notice so the dead tab reads as "done" rather than "broken".
         if self.win:
             self.win.present()
         if "code" in qs:
             self._toast(tr("Signed in. You can close the browser tab that's "
-                           "still loading."))
+                           "still loading.") if browser == SYSTEM_BROWSER
+                        else tr("Signed in"))
         GLib.idle_add(cb, qs)
         return True
 
@@ -519,15 +536,52 @@ class AvdApp(Gtk.Application):
         try:
             mons = Gdk.Display.get_default().get_monitors()
             self._n_monitors = max(1, mons.get_n_items())
+            metadata = []
+            for index in range(mons.get_n_items()):
+                monitor = mons.get_item(index)
+                geometry = monitor.get_geometry()
+                connector = getattr(monitor, "get_connector", lambda: None)()
+                metadata.append({
+                    "connector": connector or "",
+                    "x": geometry.x, "y": geometry.y,
+                    "width": geometry.width, "height": geometry.height,
+                    "scale": monitor.get_scale_factor() or 1,
+                })
+            self._gdk_monitor_metadata = metadata
+            if self._monitor_model is None:
+                self._monitor_model = mons
+                mons.connect("items-changed", lambda *_: self._detect_displays())
         except Exception:
             mons, self._n_monitors = None, 1
+            self._gdk_monitor_metadata = []
         try:
-            if self.win.get_mapped() or not mons:
-                self._scale = self.win.get_scale_factor() or 1
-            else:   # started hidden in the tray: no window yet, ask the monitor
-                self._scale = mons.get_item(0).get_scale_factor() or 1
+            surface = self.win.get_surface() if self.win.get_mapped() else None
+            monitor = Gdk.Display.get_default().get_monitor_at_surface(surface) if surface else None
+            if monitor is None and mons and mons.get_n_items():
+                monitor = mons.get_item(0)
+            self._scale = (getattr(monitor, "get_scale", monitor.get_scale_factor)() or 1
+                           if monitor is not None else self.win.get_scale_factor() or 1)
         except Exception:
             self._scale = 1
+
+    def _freerdp_monitors(self, backend=None):
+        """Probe SDL's display namespace; its IDs, unlike GDK order, are valid for
+        FreeRDP's /monitors option."""
+        monitors = display.freerdp_monitors(config.SDL, backend=backend)
+        return display.enrich_monitors(monitors, self._gdk_monitor_metadata)
+
+    def _monitor_layouts(self, res, session=None):
+        """Return the cache belonging to the setting that selected monitor mode."""
+        session = session or self.current
+        resource = (session.resource_settings if session else {}).get(
+            res["id"], {}) if res else {}
+        if resource.get("multimon") == "selected":
+            value = resource.get("monitor_layouts", {})
+        else:
+            default = self._settings.get("_default", {})
+            value = default.get("monitor_layouts", {}) \
+                if default.get("multimon") == "selected" else {}
+        return value if isinstance(value, dict) else {}
 
     def _background_refresh(self, session):
         if session.local:
@@ -1148,20 +1202,59 @@ class AvdApp(Gtk.Application):
                 pass
         return session.web_session
 
-    def _use_browser_signin(self):
-        """True when sign-in should go through the system browser (auth-code +
-        PKCE) instead of the embedded WebView. Needed for tenants that enforce
-        certificate-based auth (smart card / CAC / PIV): WebKitGTK has no PKCS#11
-        bridge, so it can't present a client certificate and sign-in fails before
-        the card is ever read (issue #17) — the real browser can. The browser
-        also gives passkeys/FIDO and existing SSO. AVD_BROWSER_SIGNIN forces it
-        on/off; otherwise it's the saved toggle."""
+    def _selected_signin_browser(self, external=False):
+        """Resolve the saved browser without ever launching a missing executable."""
         env = os.environ.get("AVD_BROWSER_SIGNIN", "").strip().lower()
         if env in ("1", "true", "yes", "on"):
-            return True
+            return SYSTEM_BROWSER
         if env in ("0", "false", "no", "off"):
-            return False
-        return bool(self._settings.get("_browser_signin", False))
+            return WEBKIT_BROWSER if not external else SYSTEM_BROWSER
+        selected, unavailable, _ = migrate_browser_preference(
+            self._settings, self._edge_browser.discovered)
+        self._signin_browser_effective = selected
+        self._signin_browser_unavailable = unavailable
+        if external and selected == WEBKIT_BROWSER:
+            return next(
+                (variant.key for variant in EDGE_VARIANTS
+                 if variant.key in self._edge_browser.discovered),
+                SYSTEM_BROWSER)
+        return selected
+
+    def _browser_label(self, key):
+        return next(
+            (tr(choice.label) for choice in self._edge_browser.choices()
+             if choice.key == key), key or tr("unknown browser"))
+
+    def _warn_unavailable_browser(self):
+        if not self._signin_browser_unavailable:
+            return
+        self._toast(tr(
+            "The saved sign-in browser is unavailable. Using {browser}; "
+            "choose an available browser in Default settings.").format(
+                browser=self._browser_label(self._signin_browser_effective)),
+            timeout=14)
+
+    def _launch_auth_browser(self, key, url, lease_box=None):
+        if key == SYSTEM_BROWSER:
+            Gio.AppInfo.launch_default_for_uri(url, None)
+            return
+        if key == WEBKIT_BROWSER:
+            raise BrowserUnavailable(key)
+        if lease_box is not None and lease_box[0] is not None:
+            lease_box[0].open(url)
+        else:
+            lease = self._edge_browser.launch(key, url)
+            if lease_box is not None:
+                lease_box[0] = lease
+
+    def _close_signin_surface(self):
+        if self._signin_dlg is None:
+            return
+        old, self._signin_dlg = self._signin_dlg, None
+        close_browser = getattr(old, "_close_auth_browser", None)
+        if close_browser is not None:
+            close_browser()
+        old.destroy()
 
     def _interactive_signin(self, session=None):
         # Device-code is kept as a hidden fallback (AVD_DEVICE_CODE=1) for the
@@ -1170,8 +1263,10 @@ class AvdApp(Gtk.Application):
         if os.environ.get("AVD_DEVICE_CODE", "").strip().lower() in ("1", "true", "yes", "on"):
             self._devicecode_signin(session)
             return
-        if self._use_browser_signin():
-            self._browser_signin(session)
+        browser = self._selected_signin_browser()
+        self._warn_unavailable_browser()
+        if browser != WEBKIT_BROWSER:
+            self._browser_signin(session, browser)
             return
         session = session or self.current
         if session is None:
@@ -1183,8 +1278,7 @@ class AvdApp(Gtk.Application):
         # down and start fresh, so closing and reopening is always a clean slate
         # (the user's rule: close must close, reopen must resume from clean).
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
         verifier = _b64url(secrets.token_bytes(64))
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
         state = secrets.token_urlsafe(16)
@@ -1211,6 +1305,7 @@ class AvdApp(Gtk.Application):
         # a standalone top-level, since a modal dialog needs a visible parent.
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"), transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(520, 640)
         # Shared PERSISTENT session (SSO cookies kept on disk) so a re-auth is a
         # click-through and the connection-time token can be fetched silently.
@@ -1322,17 +1417,15 @@ class AvdApp(Gtk.Application):
     def _start_browser_signin(self):
         """Hero shortcut: switch to system-browser sign-in and start it. Sticky,
         because a tenant that needs it (certificate-based auth) needs it for
-        every re-auth, and the toggle is reversible in Default settings."""
-        self._settings["_browser_signin"] = True
+        every re-auth, and the selector is reversible in Default settings."""
+        self._settings[SIGNIN_BROWSER_KEY] = SYSTEM_BROWSER
+        self._signin_browser_effective = SYSTEM_BROWSER
+        self._signin_browser_unavailable = None
         storage.save_settings(self._settings)
         self._interactive_signin()
 
-    def _browser_signin(self, session=None):
-        """System-browser auth-code + PKCE sign-in (issue #17). Opens the real
-        browser so a smart card / certificate can be used, and captures the code
-        on a loopback redirect. If the loopback can't bind or isn't a registered
-        redirect for the client, the user falls back to pasting the final URL —
-        the OOB nativeclient flow, exactly like FreeRDP's 'Browse to:'."""
+    def _browser_signin(self, session=None, browser=None):
+        """External-browser auth-code + PKCE sign-in (issue #17)."""
         session = session or self.current
         if session is None:
             self._add_account()
@@ -1340,8 +1433,7 @@ class AvdApp(Gtk.Application):
         if session.removed:
             return
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
 
         verifier = _b64url(secrets.token_bytes(64))
         challenge = _b64url(hashlib.sha256(verifier.encode()).digest())
@@ -1361,10 +1453,13 @@ class AvdApp(Gtk.Application):
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"),
                      transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(480, -1)
         self._signin_dlg = dlg
         done = [False]
         server_ref = [None]
+        browser_lease = [None]
+        browser = browser or self._selected_signin_browser(external=True)
         redirect_used = [None]   # which redirect_uri the current authorize used
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
@@ -1429,6 +1524,12 @@ class AvdApp(Gtk.Application):
                 threading.Thread(target=lambda: (srv.shutdown(), srv.server_close()),
                                  daemon=True).start()
 
+        def close_browser():
+            if browser_lease[0] is not None:
+                browser_lease[0].close()
+                browser_lease[0] = None
+        dlg._close_auth_browser = close_browser
+
         def on_code_main(qs):
             if not done[0] and self._signin_dlg is dlg:
                 self._browser_complete(session, dlg, verifier, redirect_used[0],
@@ -1454,9 +1555,22 @@ class AvdApp(Gtk.Application):
 
         def launch(url):
             try:
-                Gio.AppInfo.launch_default_for_uri(url, None)
-            except Exception:
-                pass
+                self._launch_auth_browser(browser, url, browser_lease)
+                return True
+            except BrowserProfileInUse:
+                status.set_text(tr(
+                    "That dedicated Edge sign-in profile is already open. "
+                    "Close its app window and retry, or choose another "
+                    "sign-in browser."))
+                return False
+            except Exception as error:
+                status.set_text(tr(
+                    "Could not open {browser}. Choose another sign-in browser "
+                    "in Default settings.").format(
+                        browser=self._browser_label(browser)))
+                print(f"Could not launch sign-in browser: {type(error).__name__}",
+                      file=sys.stderr)
+                return False
 
         def begin_paste(*_):
             shutdown_server()
@@ -1486,7 +1600,7 @@ class AvdApp(Gtk.Application):
             # link stays as a manual fallback if the handler is not registered.
             shutdown_server()
             redirect_used[0] = config.BROKER_REDIRECT
-            self._pending_scheme = (state, on_code_main)
+            self._pending_scheme = (state, on_code_main, browser)
             launch(authorize_url(config.BROKER_REDIRECT))
 
         open_btn.connect("clicked", lambda *_: launch(authorize_url(
@@ -1522,11 +1636,13 @@ class AvdApp(Gtk.Application):
             if self._pending_scheme and self._pending_scheme[0] == state:
                 self._pending_scheme = None
             shutdown_server()
+            close_browser()
             if not done[0]:
                 session.pending_launch = None
                 self._discard_add(session)
         dlg.connect("destroy", on_closed)
-        dlg.connect("close-request", lambda w: (w.destroy(), True)[1])
+        dlg.connect("close-request",
+                    lambda w: (close_browser(), w.destroy(), True)[2])
 
         # Loopback auto-capture (http://localhost:<port>) only works where that
         # redirect is registered for the public MS Remote Desktop client. On
@@ -1561,6 +1677,9 @@ class AvdApp(Gtk.Application):
         shutdown_server()
         if self._signin_dlg is dlg:
             self._signin_dlg = None
+        close_browser = getattr(dlg, "_close_auth_browser", None)
+        if close_browser is not None:
+            close_browser()
         dlg.destroy()
         if message is not None:
             self._signin_failed(session, message)
@@ -1599,12 +1718,12 @@ class AvdApp(Gtk.Application):
         # Same single-surface contract as the WebView flow: tear any existing
         # sign-in window down so closing and reopening is always a clean slate.
         if self._signin_dlg is not None:
-            old, self._signin_dlg = self._signin_dlg, None
-            old.destroy()
+            self._close_signin_surface()
 
         parent = self.win if self.win and self.win.get_visible() else None
         dlg = create(Gtk.Window, title=tr("Sign in"),
                      transient_for=parent, modal=parent is not None)
+        dlg._auth_session = session
         dlg.set_default_size(460, -1)
         self._signin_dlg = dlg
         cancelled = threading.Event()
@@ -1763,6 +1882,9 @@ class AvdApp(Gtk.Application):
         session = self.current
         if session is None:
             return
+        if (self._signin_dlg is not None
+                and getattr(self._signin_dlg, "_auth_session", None) is session):
+            self._close_signin_surface()
         session.close()
         if session.refresh_source:
             GLib.source_remove(session.refresh_source)
@@ -2182,6 +2304,7 @@ class AvdApp(Gtk.Application):
         child._remoteapp_connection = None
         attempt.is_current = lambda: getattr(child, "_attempt", None) is attempt
         child._launching = True
+        self._detect_displays()
         self._set_tile_state(res["id"], "state-connecting", session, attempt=attempt)
         self._set_status(tr("Connecting to {resource}…").format(resource=res['title']), session, attempt=attempt)
         self._set_connecting(res["id"], res["title"], True, session, attempt=attempt)
@@ -2383,7 +2506,7 @@ class AvdApp(Gtk.Application):
         if nla and "/d:" not in extra:
             argv.append("/d:")
         scale = os.environ.get("AVD_SCALE") or self._eff("scale", res, session) \
-            or str(100 * max(1, self._scale))
+            or str(round(100 * max(1, self._scale)))
         # Pin the host cert on first use by default; only turn the check off if
         # the user opted out (e.g. a pooled host pool whose certs rotate). Env
         # override: AVD_CERT=ignore / verify.
@@ -2411,44 +2534,65 @@ class AvdApp(Gtk.Application):
         layout = display.monitor_layout()
         n_monitors = len(layout) if layout else self._n_monitors
         setting = None
+        monitor_ids = None
+        selected_sdl_monitors = []
         if forced_multimon:
             want_multimon = True
         elif mm in ("0", "off", "false", "no"):
             want_multimon = False
         else:
-            setting = self._eff("multimon", res, session)      # "on"/"off"/None
-            want_multimon = (setting == "on") if setting else (n_monitors > 1)
-        # An explicit opt-in — AVD_MULTIMON=1 or the Multi-monitor "On" setting —
-        # skips the Wayland squish guard below: the user has chosen multi-monitor
-        # knowing how it can look on Wayland. Auto-detection (more than one monitor,
-        # no explicit choice) stays conservative and falls back.
-        multimon_opted_in = forced_multimon or setting == "on"
-        # On Wayland (native backend or XWayland) the FreeRDP SDL client can render
-        # the whole remote desktop squished into every per-monitor window instead of
-        # each window's own slice (issue #66), so auto-detection connects on the
-        # primary only and says how to override. Separately, the bundled FreeRDP
+            setting = self._eff("multimon", res, session)  # on/off/selected/None
+            if setting == "selected":
+                selected_sdl_monitors = self._freerdp_monitors(
+                    env.get("SDL_VIDEODRIVER"))
+                monitor_ids = display.selected_monitor_ids(
+                    selected_sdl_monitors, self._monitor_layouts(res, session))
+                selected_ids = set(monitor_ids)
+                selected_sdl_monitors = [
+                    monitor for monitor in selected_sdl_monitors
+                    if monitor.id in selected_ids]
+                if (len(selected_sdl_monitors) > 1
+                        and not display.monitors_are_contiguous(selected_sdl_monitors)):
+                    fallback = next((
+                        monitor for monitor in selected_sdl_monitors
+                        if monitor.primary), selected_sdl_monitors[0])
+                    selected_sdl_monitors = [fallback]
+                    monitor_ids = [fallback.id]
+                want_multimon = len(monitor_ids) > 1
+            else:
+                want_multimon = (setting == "on") if setting else (n_monitors > 1)
+        # Explicit All/Selected monitors bypass the conservative XWayland guard.
+        multimon_opted_in = forced_multimon or setting in ("on", "selected")
+        # The legacy squish workaround (issue #66) applies only to XWayland.
+        # Native Wayland needs no such fallback. Separately, the bundled FreeRDP
         # anchors the layout at the top-left monitor, which works for any primary
         # except a staggered layout where no monitor sits at the top-left corner
         # (it can't be anchored without a negative origin the AVD host stalls on) —
         # that rare case falls back to the primary rather than hang (display.py), for
         # the "On" setting too; AVD_MULTIMON=1 forces past even that (testers).
         if want_multimon:
-            if display.session_is_wayland() and not multimon_opted_in:
+            if (display.session_is_wayland()
+                    and env.get("SDL_VIDEODRIVER") == "x11"
+                    and not multimon_opted_in):
                 want_multimon = False
-                self._toast(tr("Connected on your primary display only. On Wayland the "
-                               "remote desktop can render squished across multiple monitors "
-                               "(issue #66), so the app uses one display by default. To use "
-                               "all monitors anyway, turn on Default settings → "
-                               "Multi-monitor; for correct scaling, log in to an X11/Xorg "
-                               "session."), timeout=14)
-            elif display.multimon_will_wedge_now() and not forced_multimon:
+                self._toast(tr("Connected on your primary display only. XWayland can "
+                               "render the remote desktop squished across multiple monitors "
+                               "(issue #66). Select the Wayland display backend or choose "
+                               "All monitors to override."), timeout=14)
+            elif ((display.multimon_will_wedge([
+                    (monitor.name, monitor.primary, monitor.x, monitor.y,
+                     monitor.width, monitor.height)
+                    for monitor in selected_sdl_monitors])
+                   if selected_sdl_monitors else display.multimon_will_wedge_now())
+                  and not forced_multimon):
                 want_multimon = False
+                monitor_ids = None
                 self._toast(tr("Connected on your primary display only. Multi-monitor "
                                "needs one of your displays at the top-left corner of the "
                                "layout; line up your displays' top edges in your system's "
                                "Display settings to use all monitors."), timeout=14)
         try:
-            argv += build_display_args(path, extra, want_multimon)
+            argv += build_display_args(path, extra, want_multimon, monitor_ids)
         except (OSError, ValueError) as error:
             if not attempt.active():
                 return
@@ -2952,7 +3096,7 @@ class AvdApp(Gtk.Application):
         return dst
 
     def _resolve_aad_browser(self, master, url, res, session, attempt=None):
-        """Service a connection-time 'Browse to:' prompt through the SYSTEM
+        """Service a connection-time 'Browse to:' prompt through an external
         browser instead of the embedded WebView, so a smart card / CAC
         certificate can be presented (the WebView can't — issue #17). FreeRDP
         stays blocked on stdin while the user signs in and pastes the final
@@ -2975,12 +3119,28 @@ class AvdApp(Gtk.Application):
         scheme = self._scheme_connect(session)
         waiter_box = [None]
         done = [False]
+        browser_lease = [None]
+        browser = self._selected_signin_browser(external=True)
+        self._warn_unavailable_browser()
 
         def launch(target):
             try:
-                Gio.AppInfo.launch_default_for_uri(target, None)
-            except Exception:
-                pass
+                self._launch_auth_browser(browser, target, browser_lease)
+                return True
+            except BrowserProfileInUse:
+                self._error(tr(
+                    "That dedicated Edge sign-in profile is already open. "
+                    "Close its app window and retry, or choose another "
+                    "sign-in browser."))
+                return False
+            except Exception as error:
+                self._error(tr(
+                    "Could not open {browser}. Choose another sign-in browser "
+                    "in Default settings.").format(
+                        browser=self._browser_label(browser)))
+                print(f"Could not launch sign-in browser: {type(error).__name__}",
+                      file=sys.stderr)
+                return False
 
         parent = self.win if self.win and self.win.get_visible() else None
         win = create(Gtk.Window,
@@ -3029,6 +3189,9 @@ class AvdApp(Gtk.Application):
                     pass
             if attempt is not None and attempt.close_auth is close_auth:
                 attempt.close_auth = None
+            if browser_lease[0] is not None:
+                browser_lease[0].close()
+                browser_lease[0] = None
             if redirect_uri and not session.removed and (attempt is None or attempt.active()):
                 try:
                     os.write(master, (redirect_uri + "\n").encode())
@@ -3067,7 +3230,7 @@ class AvdApp(Gtk.Application):
             attempt.close_auth = close_auth
         if scheme:
             # Let do_open deliver the caught ms-appx-web redirect to this prompt.
-            waiter_box[0] = {"finish": finish, "attempt": attempt}
+            waiter_box[0] = {"finish": finish, "attempt": attempt, "browser": browser}
             self._conn_scheme_waiters.append(waiter_box[0])
         launch(url)                 # open immediately, like the manual flow
         win.present()
@@ -3475,6 +3638,75 @@ class AvdApp(Gtk.Application):
         mm_dd.set_selected(storage.MULTIMON_VALUES.index(mv) if mv in storage.MULTIMON_VALUES else 0)
         box.append(self._form_row(tr("Monitors"), mm_dd))
 
+        monitor_backend = cur.get(
+            "display_backend",
+            self._settings.get("_default", {}).get("display_backend", "wayland"))
+        current_monitors = self._freerdp_monitors(monitor_backend)
+        current_layout = display.monitor_layout_key(current_monitors)
+        saved_layouts = cur.get("monitor_layouts", {})
+        if not isinstance(saved_layouts, dict):
+            saved_layouts = {}
+        active_ids = set(display.selected_monitor_ids(current_monitors, saved_layouts))
+        monitor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        monitor_fixed = Gtk.Fixed()
+        monitor_fixed.set_size_request(380, 180)
+        monitor_buttons = {}
+
+        def update_monitor_indicator(button, number, identity):
+            indicator = " ✓" if button.get_active() else ""
+            button.set_label(f"{number}{indicator}\n{identity}")
+
+        for number, monitor in enumerate(current_monitors, 1):
+            identity = monitor.connector or monitor.name
+            button = create(Gtk.ToggleButton, label=f"{number}\n{identity}")
+            button.add_css_class("monitor-tile")
+            button.connect("toggled", update_monitor_indicator, number, identity)
+            button.set_active(monitor.id in active_ids)
+            accessible = tr("Monitor {number}: {name}, {width} by {height} at {x}, {y}").format(
+                number=number, name=identity, width=monitor.width,
+                height=monitor.height, x=monitor.x, y=monitor.y)
+            button.set_tooltip_text(accessible)
+            monitor_buttons[monitor.id] = button
+            monitor_fixed.put(button, 0, 0)
+        for monitor in current_monitors:
+            x, y, width, height = display.monitor_diagram_boxes(
+                current_monitors)[monitor.id]
+            button = monitor_buttons[monitor.id]
+            monitor_fixed.move(button, x, y)
+            button.set_size_request(width, height)
+        monitor_box.append(monitor_fixed)
+        monitor_error = create(Gtk.Label, xalign=0, wrap=True)
+        monitor_error.add_css_class("error")
+        monitor_box.append(monitor_error)
+        box.append(monitor_box)
+        selected_monitor_index = storage.MULTIMON_VALUES.index("selected")
+        validate_controls = [None]
+
+        def monitor_selection_valid():
+            selected = [
+                monitor for monitor in current_monitors
+                if monitor_buttons[monitor.id].get_active()]
+            return bool(selected) and display.monitors_are_contiguous(selected)
+
+        def update_monitor_box(*_):
+            selected = mm_dd.get_selected() == selected_monitor_index
+            monitor_box.set_visible(selected)
+            if not current_monitors:
+                monitor_error.set_label(tr(
+                    "No monitors were detected by FreeRDP. Choose another monitor mode."))
+            elif any(button.get_active() for button in monitor_buttons.values()):
+                monitor_error.set_label(tr(
+                    "Selected monitors must touch along an edge."))
+            else:
+                monitor_error.set_label(tr("Select at least one monitor."))
+            monitor_error.set_visible(selected and not monitor_selection_valid())
+            if validate_controls[0]:
+                validate_controls[0]()
+        mm_dd.connect("notify::selected", update_monitor_box)
+        for button in monitor_buttons.values():
+            button.connect("toggled", update_monitor_box)
+        update_monitor_box()
+
         cert_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.CERT_LABELS]))
         cv = cur.get("cert", "auto")
         cert_dd.set_selected(storage.CERT_VALUES.index(cv) if cv in storage.CERT_VALUES else 0)
@@ -3565,7 +3797,10 @@ class AvdApp(Gtk.Application):
                      and all(dd.get_selected() < len(HOTKEY_KEYS) for dd in action_dropdowns.values())
                      and len({dd.get_selected() for dd in action_dropdowns.values()}) == len(action_dropdowns))
             shortcut_error.set_visible(not valid)
-            save.set_sensitive(hk_dd.get_selected() != hotkey_custom_index or valid)
+            monitors_valid = (mm_dd.get_selected() != selected_monitor_index
+                              or monitor_selection_valid())
+            save.set_sensitive((hk_dd.get_selected() != hotkey_custom_index or valid)
+                               and monitors_valid)
             update_hotkey_note()
         default_hotkeys = self._settings.get("_default", {}).get("hotkeys", "auto")
         def describe_shortcut(modifiers, key):
@@ -3597,6 +3832,7 @@ class AvdApp(Gtk.Application):
             else:
                 text = tr("Right Shift + D disconnects. Choose Disabled to send all keys to the remote PC, or Custom to change shortcuts. All actions share the same modifiers.")
             bind(hotkey_note, "label", text)
+        validate_controls[0] = validate_shortcuts
         def update_shortcuts(*_):
             shortcut_box.set_visible(hk_dd.get_selected() == hotkey_custom_index)
             validate_shortcuts()
@@ -3673,14 +3909,41 @@ class AvdApp(Gtk.Application):
             dialog.select_folder(parent, None, on_selected)
         share_browse.connect("clicked", choose_share_folder)
 
-        # Sign-in browser identity (User-Agent). Lets a tenant that blocks Linux
-        # at sign-in via Conditional Access be satisfied by posing as Edge/Chrome
-        # on Windows (issue #28). Stored value is the literal UA string; "Custom…"
-        # reveals an entry. It is account-wide (Default only, not per resource):
-        # every sign-in webview shares one SSO session, so a per-resource identity
-        # that differed from the account's would just fail to connect.
+        # Account-wide sign-in browser and embedded-WebKit identity.
         ua_dd = None
         if res is None:
+            browser_choices = self._edge_browser.choices()
+            browser_keys = [choice.key for choice in browser_choices]
+            browser_dd = create(
+                Gtk.DropDown,
+                model=strings([tr(choice.label) for choice in browser_choices]))
+            selected_browser, unavailable_browser, _ = \
+                migrate_browser_preference(
+                    self._settings, self._edge_browser.discovered)
+            self._signin_browser_effective = selected_browser
+            self._signin_browser_unavailable = unavailable_browser
+            browser_dd.set_selected(
+                browser_keys.index(selected_browser)
+                if selected_browser in browser_keys else 0)
+            box.append(self._form_row(tr("Sign-in browser"), browser_dd))
+
+            unavailable_note = create(Gtk.Label, xalign=0, wrap=True)
+            unavailable_note.add_css_class("error")
+            unavailable_note.set_visible(bool(self._signin_browser_unavailable))
+            if self._signin_browser_unavailable:
+                unavailable_note.set_label(tr(
+                    "Your saved sign-in browser is unavailable. Select an "
+                    "available browser; the first available option is used "
+                    "until you do."))
+
+            browser_note = create(Gtk.Label, xalign=0, wrap=True,
+                label=tr("Edge app mode uses a dedicated persistent profile for "
+                         "passkeys and sign-in state. The system browser opens "
+                         "an external window."))
+            browser_note.add_css_class("tile-sub")
+
+            # Lets a tenant that blocks Linux at sign-in via Conditional Access
+            # be satisfied by posing as Edge/Chrome on Windows (issue #28).
             uav = cur.get("user_agent", "auto")
             ua_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.UA_LABELS]))
             ua_entry = Gtk.Entry()
@@ -3691,31 +3954,32 @@ class AvdApp(Gtk.Application):
             else:
                 ua_dd.set_selected(len(storage.UA_LABELS) - 1)   # "Custom…"
                 bind(ua_entry, 'text', uav)
-            box.append(self._form_row(tr("Sign-in browser"), ua_dd))
+            ua_row = self._form_row(tr("Sign in user-agent"), ua_dd)
+            box.append(ua_row)
             ua_entry_row = self._form_row(tr("Custom identity"), ua_entry)
-            ua_entry_row.set_visible(ua_dd.get_selected() == len(storage.UA_LABELS) - 1)
             box.append(ua_entry_row)
-            ua_dd.connect(
-                "notify::selected",
-                lambda dd, *_: ua_entry_row.set_visible(
-                    dd.get_selected() == len(storage.UA_LABELS) - 1))
+            box.append(unavailable_note)
+            box.append(browser_note)
 
-            # Browser (device-code) sign-in. App-wide, applied immediately like
-            # Language — needed for certificate-based auth the WebView can't do
-            # (issue #17). The embedded sign-in window has no PKCS#11 bridge, so
-            # a smart card / CAC / PIV can't be presented there.
-            dc_check = create(Gtk.CheckButton, label=tr("Use the system browser to sign in"))
-            dc_check.set_active(bool(self._settings.get("_browser_signin", False)))
-            dc_check.connect("toggled", lambda c, *_: (
-                self._settings.__setitem__("_browser_signin", c.get_active()),
-                storage.save_settings(self._settings)))
-            box.append(dc_check)
-            dc_note = create(Gtk.Label, xalign=0, wrap=True,
-                label=tr("Required for certificate-based (CBA) sign-in — the built-in "
-                         "sign-in window can't present a smart card. The app shows a code "
-                         "to enter in your browser."))
-            dc_note.add_css_class("tile-sub")
-            box.append(dc_note)
+            def update_user_agent_visibility(*_):
+                embedded = browser_keys[browser_dd.get_selected()] == WEBKIT_BROWSER
+                ua_row.set_visible(embedded)
+                ua_entry_row.set_visible(
+                    embedded and
+                    ua_dd.get_selected() == len(storage.UA_LABELS) - 1)
+
+            def change_browser(dropdown, *_):
+                chosen = browser_keys[dropdown.get_selected()]
+                self._settings[SIGNIN_BROWSER_KEY] = chosen
+                self._signin_browser_effective = chosen
+                self._signin_browser_unavailable = None
+                unavailable_note.set_visible(False)
+                storage.save_settings(self._settings)
+                update_user_agent_visibility()
+
+            browser_dd.connect("notify::selected", change_browser)
+            ua_dd.connect("notify::selected", update_user_agent_visibility)
+            update_user_agent_visibility()
 
         extra_entry = Gtk.Entry()
         bind(extra_entry, 'text', cur.get("extra_args", ""))
@@ -3755,6 +4019,12 @@ class AvdApp(Gtk.Application):
                 "share_path": share_path_entry.get_text().strip(),
                 "extra_args": extra_entry.get_text().strip(),
             }
+            if entry["multimon"] == "selected" and current_layout:
+                layouts = dict(saved_layouts)
+                layouts[current_layout] = [
+                    display.monitor_key(monitor) for monitor in current_monitors
+                    if monitor_buttons[monitor.id].get_active()]
+                entry["monitor_layouts"] = layouts
             if ua_dd is not None:   # Default settings only; account-wide (issue #28)
                 ua_sel = ua_dd.get_selected()
                 if ua_sel == len(storage.UA_LABELS) - 1:        # "Custom…"
@@ -3773,6 +4043,7 @@ class AvdApp(Gtk.Application):
                     and entry.get("user_agent", "auto") == "auto" \
                     and entry.get("remoteapp", "auto") == "auto" \
                     and entry.get("display_backend", "wayland") == "wayland" \
+                    and not entry.get("monitor_layouts") \
                     and entry["share"] == ("auto" if res else "off") \
                     and not entry["share_path"] \
                     and not entry["extra_args"]:

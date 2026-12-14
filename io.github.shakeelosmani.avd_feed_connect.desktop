@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=AVD Feed + Connect Linux
+Name=AVD Feed + Connect (phealy)
 Comment=Sign in and connect to your Azure Virtual Desktop workspaces
 Exec=avd-feed-connect %u
 Icon=io.github.shakeelosmani.avd_feed_connect

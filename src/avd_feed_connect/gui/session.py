@@ -20,7 +20,8 @@ class AccountSession:
         self.deadline = 0.0
         self.refresh_source = 0
         self.refresh_lock = threading.RLock()
-        self._refresh_serial = threading.Lock()
+        # A host-token retry can force the same serialized account refresh.
+        self._refresh_serial = threading.RLock()
         self.web_session = None
         self.resources, _ = storage.load_ws_cache(directory)
         self.tiles = {}
@@ -76,12 +77,12 @@ class AccountSession:
                 self.client.save_refresh_token(tok['refresh_token'])
             return True
 
-    def refresh(self):
+    def refresh(self, force=False):
         with self._refresh_serial:
             with self.refresh_lock:
                 if self.removed:
                     return False
-                if self.token and time.monotonic() < self.deadline - 300:
+                if not force and self.token and time.monotonic() < self.deadline - 300:
                     return True
                 record = self.client.load_token_record()
             if not record:
@@ -102,7 +103,7 @@ class AccountSession:
             return True
 
     def acquire_session_token(self, scope, req_cnf, active):
-        """Serialize refresh-token rotation without replacing the feed access token."""
+        """Try cached credentials, then force one app refresh before browser fallback."""
         with self._refresh_serial:
             with self.refresh_lock:
                 if self.removed or self.local or not active():
@@ -111,8 +112,22 @@ class AccountSession:
             if not record:
                 return None
             try:
-                tok = self.client.oauth.refresh_session_token(
-                    record['refresh_token'], scope, req_cnf)
+                try:
+                    tok = self.client.oauth.refresh_session_token(
+                        record['refresh_token'], scope, req_cnf)
+                except OSError:
+                    tok = None
+                if not tok:
+                    if not active() or not self.refresh(force=True):
+                        return None
+                    with self.refresh_lock:
+                        if self.removed or not active():
+                            return None
+                        record = self.client.load_token_record()
+                    if not record:
+                        return None
+                    tok = self.client.oauth.refresh_session_token(
+                        record['refresh_token'], scope, req_cnf)
                 with self.refresh_lock:
                     if self.removed or not tok:
                         return None

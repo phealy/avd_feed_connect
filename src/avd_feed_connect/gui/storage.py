@@ -25,8 +25,9 @@ SETTINGS_FILE = os.path.join(os.path.dirname(config.CACHE), "settings.json")
 SCALE_LABELS = ["Automatic (match display)", "100%", "125%", "150%",
                 "175%", "200%", "250%", "300%"]
 SCALE_VALUES = ["auto", "100", "125", "150", "175", "200", "250", "300"]
-MULTIMON_LABELS = ["Automatic (match monitors)", "Single monitor", "All monitors"]
-MULTIMON_VALUES = ["auto", "off", "on"]
+MULTIMON_LABELS = ["Automatic (match monitors)", "Single monitor", "All monitors",
+                   "Selected monitors"]
+MULTIMON_VALUES = ["auto", "off", "on", "selected"]
 # Server-certificate handling. Anything but "ignore" pins the host cert on first
 # connect (FreeRDP /cert:tofu); "ignore" turns the check off (/cert:ignore) — the
 # escape hatch for host pools whose session-host certs rotate. "auto" inherits the

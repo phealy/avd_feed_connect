@@ -7,8 +7,7 @@
 #     call FREEZES the whole session.
 #   * the camera-redirection channel (-DCHANNEL_RDPECAM_CLIENT=ON).
 #
-# Builds and runs on GNOME 51; every source is pinned to a commit for
-# reproducibility.
+# Dependency sources are pinned upstream commits plus the patch series below.
 app-id: io.github.shakeelosmani.avd_feed_connect
 runtime: org.gnome.Platform
 runtime-version: '51'
@@ -28,18 +27,9 @@ sdk-extensions:
 finish-args:
   - --share=network                 # feed discovery, AAD sign-in, RDP gateway
   - --share=ipc
-  # Real X11 socket (not fallback-x11): the bundled FreeRDP SDL client is
-  # unstable on native Wayland, so connections are forced onto X11/XWayland and
-  # the socket must exist even on a Wayland host. The launcher GUI renders via
-  # XWayland there too. (Only one graphics socket — Flathub disallows x11+wayland.)
+  # SDL supports either backend; prefer native Wayland when available.
   - --socket=x11
-  # The GTK4 launcher GUI renders natively on Wayland when this socket is present
-  # (correct theme + fractional/HiDPI scaling — reported by AfroThundr3007730 in
-  # #17); the FreeRDP SDL child is still pinned to XWayland via GDK_BACKEND=x11 +
-  # SDL_VIDEODRIVER=x11, so it keeps using the --socket=x11 above. NOTE for
-  # mainline: Flathub lints against bare x11 + wayland together; revisit before a
-  # Flathub release (fallback-x11 can't be used here — the child needs the X11
-  # socket even on a Wayland host).
+  # The launcher selects native Wayland when available.
   - --socket=wayland
   - --socket=session-bus            # xdg portal Settings → dark/light theme follow
   - --socket=pulseaudio             # RDP audio playback + microphone redirect
@@ -53,6 +43,7 @@ finish-args:
   - --talk-name=org.kde.StatusNotifierWatcher   # tray icon
   - --talk-name=org.freedesktop.Notifications
   - --talk-name=org.freedesktop.secrets         # login keyring (libsecret) for the refresh token
+  - --talk-name=com.microsoft.identity.broker1 # optional host identity broker
   - --env=LD_LIBRARY_PATH=/app/lib
 
 # NOTE on ffmpeg: FreeRDP is built WITH_FFMPEG against the GNOME runtime's own
@@ -190,26 +181,65 @@ modules:
         tag: 1.17.0
         commit: b974e7cf2ee7392134cc12c08b76a068cf250dd8
 
-  # ---- the FreeRDP SDL3 client, our -cam tree with the pulse fixes -------
+  - name: uriparser
+    buildsystem: cmake-ninja
+    config-opts:
+      - -DCMAKE_BUILD_TYPE=Release
+      - -DURIPARSER_SHARED_LIBS=ON
+      - -DURIPARSER_BUILD_DOCS=OFF
+      - -DURIPARSER_BUILD_TESTS=OFF
+      - -DURIPARSER_BUILD_TOOLS=OFF
+    sources:
+      - type: archive
+        url: https://github.com/uriparser/uriparser/releases/download/uriparser-1.0.3/uriparser-1.0.3.tar.xz
+        sha256: a327e438e238d6c9093f1845acc44dec20d4264639a3de1f3caf0927bd852e3b
+
+  # Client library only; the optional Microsoft broker stays on the host.
+  - name: sso-mib
+    buildsystem: meson
+    config-opts:
+      - --libdir=lib
+      - -Dtools=false
+      - -Dexamples=false
+      - -Ddocumentation=false
+      - -Dtests=true
+      - -Dlibjwt=disabled
+      - -Dlibsasl2=disabled
+    run-tests: true
+    post-install:
+      - install -Dm644 ../LICENSES/LGPL-2.1-only.txt /app/share/licenses/sso-mib/COPYING
+    sources:
+      - type: git
+        url: https://github.com/siemens/sso-mib.git
+        tag: v0.11.0
+        commit: c425e481799a3eaf4740d722499f3bb93995b694
+
+  # ---- FreeRDP master with upstream rendering services -----------------
   - name: freerdp
     buildsystem: cmake-ninja
     builddir: true    # FreeRDP forbids in-source builds
     config-opts:
       - -DCMAKE_BUILD_TYPE=Release
+      - -DCMAKE_JOB_POOLS=link_pool=1
+      - -DCMAKE_JOB_POOL_LINK=link_pool
       - -DWITH_CLIENT_SDL=ON
       - -DWITH_CLIENT_SDL3=ON
       - -DWITH_CLIENT_SDL2=OFF
       - -DWITH_SERVER=OFF
       - -DWITH_SAMPLE=OFF
       - -DWITH_AAD=ON            # connection-time AAD token acquisition
+      - -DWITH_SSO_MIB=ON        # optional host broker; launcher auth-helper remains preferred
+      # WinPR's fallback URL regex rejects valid AVD gateway token characters.
+      - -DWITH_URIPARSER=ON
       # No FreeRDP-side WebView: WITH_WEBVIEW=OFF makes /sec:aad print
       # "Browse to: <url>" and read the redirect URL from stdin. The app drives
-      # that over a PTY and resolves the URL in its own hidden webview (sharing
-      # the launcher's SSO cookies), so the connection-time token is silent and
-      # there is no second embedded browser to blank out / crash.
+      # the AAD auth-helper for silent session-host authentication.
+      # If interaction is required, the app drives the PTY and resolves the URL
+      # using its own browser flow, without a second FreeRDP webview.
       - -DWITH_WEBVIEW=OFF
       - -DWITH_PULSE=ON
       - -DWITH_FFMPEG=ON
+      - -DWITH_CAIRO=ON         # mapped video bridge scaling
       - -DWITH_SWSCALE=ON
       - -DWITH_X11=ON
       - -DWITH_KRB5=OFF          # AVD gateway uses AAD, not kerberos — keeps deps lean
@@ -225,44 +255,19 @@ modules:
       - -DWINPR_UTILS_IMAGE_DIBv5=ON
     sources:
       - type: git
-        url: https://github.com/FreeRDP/FreeRDP.git
-        # FreeRDP 3.32.2. Besides the pulse hot-unplug + rdpsnd busy-loop
-        # fixes (PR #13334), the rdpecam stream-drain LED fix (3.32.0), the
-        # rdpecam media-type validation fix (249d74364a) that makes V4L camera
-        # redirection work, and the cliprdr fixes (#13496, #13527) that stop
-        # the WinPR assert abort (#7), it includes the XWayland local → remote
-        # clipboard support (#13569) and its follow-ups that we used to carry
-        # as patches: the escape-decoder hang on text like "C:\users" (#13616)
-        # and the synthesized-string size fix (e0931b4af9) — without that, the
-        # converted text was sent without its terminating null and Windows
-        # dropped the last character of every paste. Camera redirection is a
-        # build option, enabled via config-opts.
-        tag: 3.32.2
-        commit: 97eff6ddfbbfaa8e42a126d362686bd001ff8bdc
-      # 3.32.2 counts the terminating '\0' in synthesized text (needed on the
-      # wire), and the SDL client passed it on to local applications, so text
-      # copied from the cloud PC pasted with a stray character at the end.
-      # Upstream as FreeRDP#13705 (not merged yet); drop once the pinned tag
-      # includes it.
+        url: https://github.com/phealy/FreeRDP.git
+        commit: ac8fe2557f6bab98eaee322d0e53a2eff718779b
       - type: patch
         paths:
-          - patches/freerdp-0001-client-sdl-strip-terminating-null-from-local-text.patch
-          # Multi-monitor: anchor the layout at the top-left monitor so the RDP
-          # primary sits at (0,0) with no negative origins — otherwise the AVD
-          # session host stalls at logon when the OS primary isn't the top-left
-          # screen (the desktop never loads past the Welcome screen).
-          - patches/freerdp-0002-multimon-anchor-topleft-primary.patch
-          # Multi-monitor: place each SDL window on the display its monitor really
-          # belongs to (orig_screen), not the unsorted monitorId index — otherwise
-          # windows land on the wrong monitors (a shorter region on a taller panel
-          # leaves a black band).
-          - patches/freerdp-0003-sdl-window-to-correct-monitor.patch
+          - patches/freerdp-approved-features.patch
+          # Optional local diagnostics; functional features do not depend on it.
+          - patches/freerdp-local-diagnostics.patch
           # Reconnect hang: a focus-in sent while the connection is down ended
           # the SDL event loop, and the shutdown that followed waited forever
           # for an RDP thread that an auto reconnect had brought back — the
           # window froze ("Not Responding"). Focus-in is now best effort and
           # the stop survives a reconnect. Both bugs are still on FreeRDP master.
-          - patches/freerdp-0004-sdl-stop-sticks-during-reconnect.patch
+          - patches/freerdp-sdl-stop-sticks-during-reconnect.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
@@ -282,6 +287,7 @@ modules:
         - --share=network
       env:
         CARGO_HOME: /run/build/teams-redir/.cargo
+        CARGO_BUILD_JOBS: "2"
     build-commands:
       - cargo install cbindgen --root /run/build/teams-redir/.tools
       # Glob the LLVM SDK extension's actual mount dir (llvm22 here) rather than
@@ -292,16 +298,26 @@ modules:
         export PATH="$LLVM/bin:/run/build/teams-redir/.tools/bin:$PATH"
         CC=clang CXX=clang++ LIBCLANG_PATH="$LLVM/lib"
         PKG_CONFIG_PATH=/app/lib/pkgconfig &&
-        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release &&
-        cmake --build build
+        cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DTEAMS_REDIR_CODEC_WORKERS=ON &&
+        cmake --build build --parallel 4
       - install -Dm644 build/libteams-redir-client.so
         /app/lib/freerdp3/libteams-redir-client.so
       - install -Dm755 build/cargo/release/teams-redir-video
         /app/lib/freerdp3/teams-redir-video
+      - if test -x build/teams-redir-codec; then
+          install -Dm755 build/teams-redir-codec /app/lib/freerdp3/teams-redir-codec;
+        fi
     sources:
       - type: git
         url: https://github.com/vchegwidden/freerdp-teams-redir.git
-        commit: 54051fdc5e8640dfdcb0a63c974936bc1025c6f9
+        commit: b16fe18ec2d477fe317d0df15ffbb0128299008a
+      - type: patch
+        paths:
+          - patches/teams-redir-0001-video-fairness-runtime.patch
+          - patches/teams-redir-0002-h264-receive-preference.patch
+          - patches/teams-redir-0003-freerdp-embedded-video.patch
+          - patches/teams-redir-0004-isolated-codec-workers.patch
+          - patches/teams-redir-0005-header-clip-exclusions.patch
 
   # ---- the app itself ----------------------------------------------------
   - name: avd-feed-connect
@@ -328,6 +344,8 @@ modules:
       - install -Dm644 io.github.shakeelosmani.avd_feed_connect-symbolic.svg
         /app/share/avd-feed-connect/tray/io.github.shakeelosmani.avd_feed_connect-symbolic
     sources:
-      - type: git
-        url: https://github.com/shakeelosmani/avd_feed_connect.git
-        commit: ddf6aa33b9fe09df5c25ff47f9e26c5613165070
+      - type: dir
+        path: .
+        skip:
+          - .git
+          - .flatpak-builder
