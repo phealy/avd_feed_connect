@@ -53,6 +53,10 @@ import uuid
 # avd_feed_connect.http (see below), and `import http.server` would shadow it.
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
+if __name__ == "__main__" and any(arg.startswith("--cmdInFd=") for arg in sys.argv[1:]):
+    from avd_feed_connect.rdp.token_provider import run_helper
+    sys.exit(run_helper(sys.argv[1:]))
+
 # Software-composite WebKit (our sign-in webview) instead of the DMABUF/GBM
 # GPU path. That path fails to allocate a GBM buffer on some GPUs/drivers
 # (notably under XWayland / in the Flatpak sandbox, and after repeated webviews
@@ -82,6 +86,7 @@ from avd_feed_connect.gui.workspaces import select_backend as workspace_backend 
 from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
 from avd_feed_connect.rdp.resources import local_resource  # noqa: E402
 from avd_feed_connect.rdp.attempt import ConnectionAttempt  # noqa: E402
+from avd_feed_connect.rdp.token_provider import SessionTokenHelper  # noqa: E402
 from avd_feed_connect.rdp.launcher import (  # noqa: E402
     apply_client_hotkeys, apply_display_backend_env, apply_teams_video_env,
     build_display_args, drive_redirect_args,
@@ -2209,6 +2214,9 @@ class AvdApp(Gtk.Application):
         # so the prompt auto-captures (commercial default stays empty — the
         # seamless SSO webview — unless scheme_conn forces the browser path).
         az = config.azure_arg(scheme=scheme_conn)
+        if not nla and not session.local:
+            az = ",".join(part for part in (
+                az, "auth-helper:" + os.path.abspath(__file__)) if part)
         if az:
             argv.append(f"/azure:{az}")
         if session.client.upn:
@@ -2341,12 +2349,20 @@ class AvdApp(Gtk.Application):
                 self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
                 return
             master, slave = pty.openpty()
+            provider = None
             try:
+                env.pop("FREERDP_AAD_TOKEN_FD", None)
+                env.pop("AVD_AAD_AUTH_SOCKET", None)
+                if not nla and not session.local:
+                    provider = SessionTokenHelper()
+                    env["AVD_AAD_AUTH_SOCKET"] = provider.path
                 proc = subprocess.Popen(argv, env=env, stdin=slave, stdout=slave,
                                         stderr=slave, start_new_session=True,
                                         close_fds=True)
                 attempt.attach(proc)
             except Exception as error:
+                if provider is not None:
+                    provider.close()
                 os.close(master)
                 if not attempt.active():
                     return
@@ -2358,6 +2374,12 @@ class AvdApp(Gtk.Application):
                 return
             finally:
                 os.close(slave)
+        if provider is not None:
+            threading.Thread(
+                target=provider.serve,
+                args=(session,
+                      lambda: not session.removed and attempt.active() and proc.poll() is None),
+                daemon=True).start()
         def publish():
             child._workspace_placement = backend.create_placement(proc, workspace_title) if workspace_title else None
             child._proc = proc

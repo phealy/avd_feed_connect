@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import time
@@ -123,6 +124,33 @@ class OAuthClient:
                      f"{tok.get('error_description','')[:300]}")
 
     # -- silent renewal -----------------------------------------------------
+
+    def refresh_session_token(self, refresh_token, scope, req_cnf):
+        """Request a fresh session-host token bound to FreeRDP's current PoP key."""
+        scope = urllib.parse.unquote(scope, errors="strict")
+        if not re.fullmatch(
+                r"ms-device-service://termsrv\.wvd\.microsoft\.com/"
+                r"(?:name|id)/[A-Za-z0-9_-]{1,253}/user_impersonation", scope):
+            raise ValueError("Invalid session-host scope")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,1024}", req_cnf):
+            raise ValueError("Invalid session-host key")
+        cnf = json.loads(base64.urlsafe_b64decode(req_cnf + "=" * (-len(req_cnf) % 4)))
+        if (not isinstance(cnf, dict) or set(cnf) != {"kid"}
+                or not isinstance(cnf["kid"], str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{43}", cnf["kid"])):
+            raise ValueError("Invalid session-host key")
+        status, tok = http.post(config.LOGIN + "/token", {
+            "grant_type": "refresh_token", "client_id": config.CLIENT_ID,
+            "scope": scope + " offline_access openid profile",
+            "refresh_token": refresh_token, "req_cnf": req_cnf,
+        })
+        if status != 200 or not isinstance(tok, dict):
+            return None
+        access = tok.get("access_token")
+        if not isinstance(access, str) or not access or len(access) > 60000:
+            return None
+        self._check_account(tok, allow_missing_identity=True)
+        return tok
 
     def _refresh(self, rt):
         st, tok = http.post(config.LOGIN + "/token", {

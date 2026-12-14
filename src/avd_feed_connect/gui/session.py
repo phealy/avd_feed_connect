@@ -99,6 +99,33 @@ class AccountSession:
             storage.save_ws_cache(resources, self.client.upn, self.directory)
             return True
 
+    def acquire_session_token(self, scope, req_cnf, active):
+        """Serialize refresh-token rotation without replacing the feed access token."""
+        with self._refresh_serial:
+            with self.refresh_lock:
+                if self.removed or self.local or not active():
+                    return None
+                record = self.client.load_token_record()
+            if not record:
+                return None
+            try:
+                tok = self.client.oauth.refresh_session_token(
+                    record['refresh_token'], scope, req_cnf)
+                with self.refresh_lock:
+                    if self.removed or not tok:
+                        return None
+                    if tok.get('id_token'):
+                        claims = claims_from_token(tok)
+                        if self.profile['tid'] and (
+                                claims['tid'], claims['oid']) != (
+                                    self.profile['tid'], self.profile['oid']):
+                            return None
+                    if tok.get('refresh_token'):
+                        self.client.save_refresh_token(tok['refresh_token'])
+                    return tok['access_token'] if active() else None
+            except (OSError, ValueError):
+                return None
+
     def save_preferences(self):
         with self.refresh_lock:
             if not self.removed:
