@@ -147,6 +147,10 @@ window.avd-settings button, window.avd-settings entry {
   background:@avd_bg; color:@avd_ink; border-color:@avd_border_strong; box-shadow:none; }
 window.avd-settings button:hover { background:@avd_surface2; }
 window.avd-settings button.suggested-action { background:@avd_accent; color:#ffffff; }
+window.avd-settings button.monitor-tile { border:3px solid @avd_border_strong;
+  border-radius:8px; }
+window.avd-settings button.monitor-tile:checked { background:@avd_accent;
+  color:#ffffff; border-color:@avd_accent; }
 window.avd-settings entry > text > placeholder { color:@avd_faint; }
 window.avd-settings popover > contents { background:@avd_surface; color:@avd_ink;
   border-color:@avd_border; }

@@ -175,8 +175,10 @@ class AvdApp(Gtk.Application):
         self._workspace_expanded = {}  # (account id, workspace name) → bool
         self._tiles = []            # GTK4 FlowBox has no get_children(); track ours
         self._signout_item = None
-        self._scale = 1             # client display scale factor (1 or 2 = HiDPI)
+        self._scale = 1             # client display scale, including fractional HiDPI
         self._n_monitors = 1        # how many monitors the compositor reports
+        self._gdk_monitor_metadata = []
+        self._monitor_model = None
         self._settings = storage.load_settings()   # application-wide defaults and appearance
         if "_teams_redir_vaapi" in self._settings:
             legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
@@ -485,15 +487,52 @@ class AvdApp(Gtk.Application):
         try:
             mons = Gdk.Display.get_default().get_monitors()
             self._n_monitors = max(1, mons.get_n_items())
+            metadata = []
+            for index in range(mons.get_n_items()):
+                monitor = mons.get_item(index)
+                geometry = monitor.get_geometry()
+                connector = getattr(monitor, "get_connector", lambda: None)()
+                metadata.append({
+                    "connector": connector or "",
+                    "x": geometry.x, "y": geometry.y,
+                    "width": geometry.width, "height": geometry.height,
+                    "scale": monitor.get_scale_factor() or 1,
+                })
+            self._gdk_monitor_metadata = metadata
+            if self._monitor_model is None:
+                self._monitor_model = mons
+                mons.connect("items-changed", lambda *_: self._detect_displays())
         except Exception:
             mons, self._n_monitors = None, 1
+            self._gdk_monitor_metadata = []
         try:
-            if self.win.get_mapped() or not mons:
-                self._scale = self.win.get_scale_factor() or 1
-            else:   # started hidden in the tray: no window yet, ask the monitor
-                self._scale = mons.get_item(0).get_scale_factor() or 1
+            surface = self.win.get_surface() if self.win.get_mapped() else None
+            monitor = Gdk.Display.get_default().get_monitor_at_surface(surface) if surface else None
+            if monitor is None and mons and mons.get_n_items():
+                monitor = mons.get_item(0)
+            self._scale = (getattr(monitor, "get_scale", monitor.get_scale_factor)() or 1
+                           if monitor is not None else self.win.get_scale_factor() or 1)
         except Exception:
             self._scale = 1
+
+    def _freerdp_monitors(self, backend=None):
+        """Probe SDL's display namespace; its IDs, unlike GDK order, are valid for
+        FreeRDP's /monitors option."""
+        monitors = display.freerdp_monitors(config.SDL, backend=backend)
+        return display.enrich_monitors(monitors, self._gdk_monitor_metadata)
+
+    def _monitor_layouts(self, res, session=None):
+        """Return the cache belonging to the setting that selected monitor mode."""
+        session = session or self.current
+        resource = (session.resource_settings if session else {}).get(
+            res["id"], {}) if res else {}
+        if resource.get("multimon") == "selected":
+            value = resource.get("monitor_layouts", {})
+        else:
+            default = self._settings.get("_default", {})
+            value = default.get("monitor_layouts", {}) \
+                if default.get("multimon") == "selected" else {}
+        return value if isinstance(value, dict) else {}
 
     def _background_refresh(self, session):
         if session.local:
@@ -2068,6 +2107,7 @@ class AvdApp(Gtk.Application):
         child._attempt = attempt
         attempt.is_current = lambda: getattr(child, "_attempt", None) is attempt
         child._launching = True
+        self._detect_displays()
         self._set_tile_state(res["id"], "state-connecting", session, attempt=attempt)
         self._set_status(tr("Connecting to {resource}…").format(resource=res['title']), session, attempt=attempt)
         self._set_connecting(res["id"], res["title"], True, session, attempt=attempt)
@@ -2238,7 +2278,7 @@ class AvdApp(Gtk.Application):
         if nla and "/d:" not in extra:
             argv.append("/d:")
         scale = os.environ.get("AVD_SCALE") or self._eff("scale", res, session) \
-            or str(100 * max(1, self._scale))
+            or str(round(100 * max(1, self._scale)))
         # Pin the host cert on first use by default; only turn the check off if
         # the user opted out (e.g. a pooled host pool whose certs rotate). Env
         # override: AVD_CERT=ignore / verify.
@@ -2266,44 +2306,65 @@ class AvdApp(Gtk.Application):
         layout = display.monitor_layout()
         n_monitors = len(layout) if layout else self._n_monitors
         setting = None
+        monitor_ids = None
+        selected_sdl_monitors = []
         if forced_multimon:
             want_multimon = True
         elif mm in ("0", "off", "false", "no"):
             want_multimon = False
         else:
-            setting = self._eff("multimon", res, session)      # "on"/"off"/None
-            want_multimon = (setting == "on") if setting else (n_monitors > 1)
-        # An explicit opt-in — AVD_MULTIMON=1 or the Multi-monitor "On" setting —
-        # skips the Wayland squish guard below: the user has chosen multi-monitor
-        # knowing how it can look on Wayland. Auto-detection (more than one monitor,
-        # no explicit choice) stays conservative and falls back.
-        multimon_opted_in = forced_multimon or setting == "on"
-        # On Wayland (native backend or XWayland) the FreeRDP SDL client can render
-        # the whole remote desktop squished into every per-monitor window instead of
-        # each window's own slice (issue #66), so auto-detection connects on the
-        # primary only and says how to override. Separately, the bundled FreeRDP
+            setting = self._eff("multimon", res, session)  # on/off/selected/None
+            if setting == "selected":
+                selected_sdl_monitors = self._freerdp_monitors(
+                    env.get("SDL_VIDEODRIVER"))
+                monitor_ids = display.selected_monitor_ids(
+                    selected_sdl_monitors, self._monitor_layouts(res, session))
+                selected_ids = set(monitor_ids)
+                selected_sdl_monitors = [
+                    monitor for monitor in selected_sdl_monitors
+                    if monitor.id in selected_ids]
+                if (len(selected_sdl_monitors) > 1
+                        and not display.monitors_are_contiguous(selected_sdl_monitors)):
+                    fallback = next((
+                        monitor for monitor in selected_sdl_monitors
+                        if monitor.primary), selected_sdl_monitors[0])
+                    selected_sdl_monitors = [fallback]
+                    monitor_ids = [fallback.id]
+                want_multimon = len(monitor_ids) > 1
+            else:
+                want_multimon = (setting == "on") if setting else (n_monitors > 1)
+        # Explicit All/Selected monitors bypass the conservative XWayland guard.
+        multimon_opted_in = forced_multimon or setting in ("on", "selected")
+        # The legacy squish workaround (issue #66) applies only to XWayland.
+        # Native Wayland needs no such fallback. Separately, the bundled FreeRDP
         # anchors the layout at the top-left monitor, which works for any primary
         # except a staggered layout where no monitor sits at the top-left corner
         # (it can't be anchored without a negative origin the AVD host stalls on) —
         # that rare case falls back to the primary rather than hang (display.py), for
         # the "On" setting too; AVD_MULTIMON=1 forces past even that (testers).
         if want_multimon:
-            if display.session_is_wayland() and not multimon_opted_in:
+            if (display.session_is_wayland()
+                    and env.get("SDL_VIDEODRIVER") == "x11"
+                    and not multimon_opted_in):
                 want_multimon = False
-                self._toast(tr("Connected on your primary display only. On Wayland the "
-                               "remote desktop can render squished across multiple monitors "
-                               "(issue #66), so the app uses one display by default. To use "
-                               "all monitors anyway, turn on Default settings → "
-                               "Multi-monitor; for correct scaling, log in to an X11/Xorg "
-                               "session."), timeout=14)
-            elif display.multimon_will_wedge_now() and not forced_multimon:
+                self._toast(tr("Connected on your primary display only. XWayland can "
+                               "render the remote desktop squished across multiple monitors "
+                               "(issue #66). Select the Wayland display backend or choose "
+                               "All monitors to override."), timeout=14)
+            elif ((display.multimon_will_wedge([
+                    (monitor.name, monitor.primary, monitor.x, monitor.y,
+                     monitor.width, monitor.height)
+                    for monitor in selected_sdl_monitors])
+                   if selected_sdl_monitors else display.multimon_will_wedge_now())
+                  and not forced_multimon):
                 want_multimon = False
+                monitor_ids = None
                 self._toast(tr("Connected on your primary display only. Multi-monitor "
                                "needs one of your displays at the top-left corner of the "
                                "layout; line up your displays' top edges in your system's "
                                "Display settings to use all monitors."), timeout=14)
         try:
-            argv += build_display_args(path, extra, want_multimon)
+            argv += build_display_args(path, extra, want_multimon, monitor_ids)
         except (OSError, ValueError) as error:
             if not attempt.active():
                 return
@@ -3072,6 +3133,75 @@ class AvdApp(Gtk.Application):
         mm_dd.set_selected(storage.MULTIMON_VALUES.index(mv) if mv in storage.MULTIMON_VALUES else 0)
         box.append(self._form_row(tr("Monitors"), mm_dd))
 
+        monitor_backend = cur.get(
+            "display_backend",
+            self._settings.get("_default", {}).get("display_backend", "wayland"))
+        current_monitors = self._freerdp_monitors(monitor_backend)
+        current_layout = display.monitor_layout_key(current_monitors)
+        saved_layouts = cur.get("monitor_layouts", {})
+        if not isinstance(saved_layouts, dict):
+            saved_layouts = {}
+        active_ids = set(display.selected_monitor_ids(current_monitors, saved_layouts))
+        monitor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        monitor_fixed = Gtk.Fixed()
+        monitor_fixed.set_size_request(380, 180)
+        monitor_buttons = {}
+
+        def update_monitor_indicator(button, number, identity):
+            indicator = " ✓" if button.get_active() else ""
+            button.set_label(f"{number}{indicator}\n{identity}")
+
+        for number, monitor in enumerate(current_monitors, 1):
+            identity = monitor.connector or monitor.name
+            button = create(Gtk.ToggleButton, label=f"{number}\n{identity}")
+            button.add_css_class("monitor-tile")
+            button.connect("toggled", update_monitor_indicator, number, identity)
+            button.set_active(monitor.id in active_ids)
+            accessible = tr("Monitor {number}: {name}, {width} by {height} at {x}, {y}").format(
+                number=number, name=identity, width=monitor.width,
+                height=monitor.height, x=monitor.x, y=monitor.y)
+            button.set_tooltip_text(accessible)
+            monitor_buttons[monitor.id] = button
+            monitor_fixed.put(button, 0, 0)
+        for monitor in current_monitors:
+            x, y, width, height = display.monitor_diagram_boxes(
+                current_monitors)[monitor.id]
+            button = monitor_buttons[monitor.id]
+            monitor_fixed.move(button, x, y)
+            button.set_size_request(width, height)
+        monitor_box.append(monitor_fixed)
+        monitor_error = create(Gtk.Label, xalign=0, wrap=True)
+        monitor_error.add_css_class("error")
+        monitor_box.append(monitor_error)
+        box.append(monitor_box)
+        selected_monitor_index = storage.MULTIMON_VALUES.index("selected")
+        validate_controls = [None]
+
+        def monitor_selection_valid():
+            selected = [
+                monitor for monitor in current_monitors
+                if monitor_buttons[monitor.id].get_active()]
+            return bool(selected) and display.monitors_are_contiguous(selected)
+
+        def update_monitor_box(*_):
+            selected = mm_dd.get_selected() == selected_monitor_index
+            monitor_box.set_visible(selected)
+            if not current_monitors:
+                monitor_error.set_label(tr(
+                    "No monitors were detected by FreeRDP. Choose another monitor mode."))
+            elif any(button.get_active() for button in monitor_buttons.values()):
+                monitor_error.set_label(tr(
+                    "Selected monitors must touch along an edge."))
+            else:
+                monitor_error.set_label(tr("Select at least one monitor."))
+            monitor_error.set_visible(selected and not monitor_selection_valid())
+            if validate_controls[0]:
+                validate_controls[0]()
+        mm_dd.connect("notify::selected", update_monitor_box)
+        for button in monitor_buttons.values():
+            button.connect("toggled", update_monitor_box)
+        update_monitor_box()
+
         cert_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.CERT_LABELS]))
         cv = cur.get("cert", "auto")
         cert_dd.set_selected(storage.CERT_VALUES.index(cv) if cv in storage.CERT_VALUES else 0)
@@ -3162,7 +3292,10 @@ class AvdApp(Gtk.Application):
                      and all(dd.get_selected() < len(HOTKEY_KEYS) for dd in action_dropdowns.values())
                      and len({dd.get_selected() for dd in action_dropdowns.values()}) == len(action_dropdowns))
             shortcut_error.set_visible(not valid)
-            save.set_sensitive(hk_dd.get_selected() != hotkey_custom_index or valid)
+            monitors_valid = (mm_dd.get_selected() != selected_monitor_index
+                              or monitor_selection_valid())
+            save.set_sensitive((hk_dd.get_selected() != hotkey_custom_index or valid)
+                               and monitors_valid)
             update_hotkey_note()
         default_hotkeys = self._settings.get("_default", {}).get("hotkeys", "auto")
         def describe_shortcut(modifiers, key):
@@ -3194,6 +3327,7 @@ class AvdApp(Gtk.Application):
             else:
                 text = tr("Right Shift + D disconnects. Choose Disabled to send all keys to the remote PC, or Custom to change shortcuts. All actions share the same modifiers.")
             bind(hotkey_note, "label", text)
+        validate_controls[0] = validate_shortcuts
         def update_shortcuts(*_):
             shortcut_box.set_visible(hk_dd.get_selected() == hotkey_custom_index)
             validate_shortcuts()
@@ -3352,6 +3486,12 @@ class AvdApp(Gtk.Application):
                 "share_path": share_path_entry.get_text().strip(),
                 "extra_args": extra_entry.get_text().strip(),
             }
+            if entry["multimon"] == "selected" and current_layout:
+                layouts = dict(saved_layouts)
+                layouts[current_layout] = [
+                    display.monitor_key(monitor) for monitor in current_monitors
+                    if monitor_buttons[monitor.id].get_active()]
+                entry["monitor_layouts"] = layouts
             if ua_dd is not None:   # Default settings only; account-wide (issue #28)
                 ua_sel = ua_dd.get_selected()
                 if ua_sel == len(storage.UA_LABELS) - 1:        # "Custom…"
@@ -3370,6 +3510,7 @@ class AvdApp(Gtk.Application):
                     and entry.get("user_agent", "auto") == "auto" \
                     and entry.get("remoteapp", "auto") == "auto" \
                     and entry.get("display_backend", "wayland") == "wayland" \
+                    and not entry.get("monitor_layouts") \
                     and entry["share"] == ("auto" if res else "off") \
                     and not entry["share_path"] \
                     and not entry["extra_args"]:

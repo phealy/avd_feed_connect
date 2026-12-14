@@ -47,7 +47,7 @@ def apply_display_backend_env(env, wayland, backend="wayland"):
     env["SDL_VIDEODRIVER"] = backend
 
 
-def build_display_args(path, extra, want_multimon):
+def build_display_args(path, extra, want_multimon, monitor_ids=None):
     """Resolve GUI display flags and conflicting settings in the feed file."""
     options = shlex.split(extra)
     dynamic = False
@@ -64,13 +64,21 @@ def build_display_args(path, extra, want_multimon):
     if dynamic:
         set_rdp_dynamic_resolution(path)
         want_multimon = False
+        monitor_ids = None
         options = [option for option in options
                    if option.lstrip("/+-").partition(":")[0]
-                   not in ("smart-sizing", "f", "multimon")]
+                   not in ("smart-sizing", "f", "multimon", "monitors")]
+
+    if monitor_ids is not None:
+        options = [option for option in options
+                   if option.lstrip("/+-").partition(":")[0] != "monitors"]
 
     set_rdp_multimon(path, want_multimon)
-    return ([] if dynamic else ["/f"]) + [
-        "/multimon" if want_multimon else "-multimon"] + options
+    args = ([] if dynamic else ["/f"])
+    args.append("/multimon" if want_multimon else "-multimon")
+    if monitor_ids:
+        args.append("/monitors:" + ",".join(str(value) for value in monitor_ids))
+    return args + options
 
 
 # sdl-freerdp reserves <modifier>+key for its own shortcuts (D disconnects, Enter

@@ -68,6 +68,60 @@ def add_saved(app, tenant, email):
     return owner
 
 
+@pytest.mark.parametrize('mapped', [False, True])
+def test_detect_displays_retains_fractional_scale(app, monkeypatch, mapped):
+    from types import SimpleNamespace
+
+    monitor = SimpleNamespace(
+        get_geometry=lambda: SimpleNamespace(x=0, y=0, width=1920, height=1200),
+        get_connector=lambda: 'eDP-1', get_scale_factor=lambda: 2,
+        get_scale=lambda: 1.5)
+    monitors = SimpleNamespace(
+        get_n_items=lambda: 1, get_item=lambda index: monitor, connect=lambda *args: None)
+    native_display = SimpleNamespace(
+        get_monitors=lambda: monitors, get_monitor_at_surface=lambda surface: monitor)
+    monkeypatch.setattr(gui.Gdk.Display, 'get_default', lambda: native_display)
+    monkeypatch.setattr(app.win, 'get_mapped', lambda: mapped)
+    monkeypatch.setattr(app.win, 'get_surface', lambda: object())
+    monkeypatch.setattr(app.win, 'get_scale_factor', lambda: 2)
+    app._detect_displays()
+    assert app._scale == 1.5
+
+
+@pytest.mark.parametrize('setting,override,expected', [
+    ('auto', None, '150'), ('125', None, '125'), ('125', '175', '175'),
+])
+def test_gui_launch_preserves_fractional_auto_scale_and_overrides(
+        app, tmp_path, monkeypatch, setting, override, expected):
+    from pathlib import Path
+
+    owner = add_saved(app, 'fractional-scale', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'desktop.rdp'
+    path.write_text('enablerdsaadauth:i:0\nuse multimon:i:0\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport os, sys\n'
+                    'assert "AVD_REMOTEAPP_ICON_BADGE" not in os.environ\n'
+                    'print(" ".join(sys.argv[1:]), flush=True)\n')
+    fake.chmod(0o755)
+    app._scale = 1.5
+    app._settings['_default'] = {'scale': setting, 'multimon': 'off'}
+    monkeypatch.delenv('AVD_SCALE', raising=False)
+    monkeypatch.delenv('AVD_REMOTEAPP_ICON_BADGE', raising=False)
+    if override is not None:
+        monkeypatch.setenv('AVD_SCALE', override)
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    app._launch(child, res, False, owner)
+    log = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    assert f'/scale-desktop:{expected}' in log.split()
+
+
 def response(tenant, email):
     claims = {'tid': tenant, 'oid': 'user', 'preferred_username': email}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
@@ -168,6 +222,242 @@ def test_display_backend_defaults_to_wayland_and_survives_saving_on_x11(app, mon
     next(w for w in descendants(dialog)
          if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
     assert gui.storage.load_settings()['_default']['display_backend'] == 'x11'
+
+
+def test_selected_monitors_diagram_persists_layouts_and_maps_reordered_ids(app, monkeypatch):
+    from avd_feed_connect.display import Monitor, monitor_layout_key
+
+    docked = [
+        Monitor(3, 'Laptop eDP-1', True, 0, 0, 1920, 1200, connector='eDP-1'),
+        Monitor(8, 'Dell DP-1', False, -2560, -200, 2560, 1440, connector='DP-1'),
+        Monitor(9, 'Dell DP-2', False, 1920, 0, 2560, 1440, connector='DP-2'),
+    ]
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: docked)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and any(w.get_model().get_string(i) == 'Selected monitors'
+                            for i in range(w.get_model().get_n_items())))
+    dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('selected'))
+    buttons = [w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+               and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
+    assert len(buttons) == 3
+    assert all(button.get_active() for button in buttons)
+    # Keep an edge-connected pair: laptop plus its right-hand dock display.
+    buttons[1].set_active(False)
+    next(w for w in descendants(dialog)
+         if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
+
+    saved = gui.storage.load_settings()['_default']
+    assert saved['multimon'] == 'selected'
+    assert len(saved['monitor_layouts'][monitor_layout_key(docked)]) == 2
+
+    reordered = [
+        Monitor(41, 'Dell DP-2', False, 1920, 0, 2560, 1440, connector='DP-2'),
+        Monitor(22, 'Laptop eDP-1', True, 0, 0, 1920, 1200, connector='eDP-1'),
+        Monitor(40, 'Dell DP-1', False, -2560, -200, 2560, 1440, connector='DP-1'),
+    ]
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: reordered)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    buttons = [w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+               and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
+    active = {button.get_tooltip_text().split(': ', 1)[1].split(',', 1)[0]
+              for button in buttons if button.get_active()}
+    assert active == {'eDP-1', 'DP-2'}
+    dialog.destroy()
+
+
+@pytest.mark.parametrize('theme', ['light', 'dark'])
+def test_selected_monitors_have_visible_selection_in_both_themes(app, monkeypatch, theme):
+    import cairo
+    from avd_feed_connect.display import Monitor
+
+    def background_rgb(button):
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 32, 32)
+        Gtk.render_background(button.get_style_context(), cairo.Context(surface),
+                              0, 0, 32, 32)
+        surface.flush()
+        pixel = surface.get_data().cast('I')[16 * (surface.get_stride() // 4) + 16]
+        return (pixel >> 16 & 255, pixel >> 8 & 255, pixel & 255)
+
+    monitors = [
+        Monitor(3, 'Left', True, 0, 0, 1920, 1080),
+        Monitor(4, 'Right', False, 1920, 0, 1920, 1080),
+    ]
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    app._set_theme(theme)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    try:
+        dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                        and any(w.get_model().get_string(i) == 'Selected monitors'
+                                for i in range(w.get_model().get_n_items())))
+        dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('selected'))
+        button = next(w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+                      and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor '))
+        button.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
+        drain()
+        selected_color = button.get_style_context().get_color().to_string()
+        found, accent = button.get_style_context().lookup_color('avd_accent')
+        assert found
+        selected_background = background_rgb(button)
+        assert selected_background == pytest.approx(
+            (accent.red * 255, accent.green * 255, accent.blue * 255), abs=1)
+        number, identity = button.get_label().split('\n', 1)
+        assert number.endswith(' ✓')
+        number = number.removesuffix(' ✓')
+        assert number.isdecimal()
+        border = button.get_style_context().get_border()
+        assert min(border.top, border.bottom, border.left, border.right) >= 3
+
+        button.set_active(False)
+        drain()
+        assert button.get_label() == f'{number}\n{identity}'
+        assert button.get_style_context().get_color().to_string() != selected_color
+        assert background_rgb(button) != selected_background
+
+        button.set_active(True)
+        drain()
+        assert button.get_label() == f'{number} ✓\n{identity}'
+        assert button.get_style_context().get_color().to_string() == selected_color
+        assert background_rgb(button) == selected_background
+    finally:
+        dialog.destroy()
+
+
+
+def test_selected_monitors_requires_detected_nonempty_selection(app, monkeypatch):
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: [])
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and any(w.get_model().get_string(i) == 'Selected monitors'
+                            for i in range(w.get_model().get_n_items())))
+    dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('selected'))
+    save = next(w for w in descendants(dialog)
+                if isinstance(w, Gtk.Button) and w.get_label() == 'Save')
+    assert not save.get_sensitive()
+    dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('off'))
+    assert save.get_sensitive()
+    dialog.destroy()
+
+
+def test_selected_monitors_rejects_noncontiguous_subset(app, monkeypatch):
+    from avd_feed_connect.display import Monitor
+    monitors = [
+        Monitor(3, 'Left DP-1', False, 0, 0, 1920, 1080, connector='DP-1'),
+        Monitor(4, 'Middle DP-2', True, 1920, 0, 1920, 1080, connector='DP-2'),
+        Monitor(5, 'Right DP-3', False, 3840, 0, 1920, 1080, connector='DP-3'),
+    ]
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and any(w.get_model().get_string(i) == 'Selected monitors'
+                            for i in range(w.get_model().get_n_items())))
+    dropdown.set_selected(gui.storage.MULTIMON_VALUES.index('selected'))
+    buttons = [w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+               and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
+    buttons[1].set_active(False)
+    save = next(w for w in descendants(dialog)
+                if isinstance(w, Gtk.Button) and w.get_label() == 'Save')
+    assert not save.get_sensitive()
+    assert any(isinstance(w, Gtk.Label)
+               and w.get_label() == 'Selected monitors must touch along an edge.'
+               and w.get_visible() for w in descendants(dialog))
+    dialog.destroy()
+
+
+def test_gui_launch_uses_selected_sdl_monitor_ids(app, tmp_path, monkeypatch):
+    from pathlib import Path
+    from avd_feed_connect.display import (
+        Monitor, monitor_key, monitor_layout_key)
+
+    owner = add_saved(app, 'monitor-launch', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'desktop.rdp'
+    path.write_text('enablerdsaadauth:i:0\nuse multimon:i:0\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport sys\nprint(" ".join(sys.argv[1:]), flush=True)\n')
+    fake.chmod(0o755)
+    monitors = [
+        Monitor(31, 'Laptop eDP-1', True, 0, 0, 1920, 1200, connector='eDP-1'),
+        Monitor(77, 'Dell DP-1', False, -2560, 0, 2560, 1440, connector='DP-1'),
+        Monitor(44, 'Dell DP-2', False, 1920, 0, 2560, 1440, connector='DP-2'),
+    ]
+    app._settings['_default'] = {
+        'multimon': 'selected',
+        'monitor_layouts': {
+            monitor_layout_key(monitors): [
+                monitor_key(monitors[0]), monitor_key(monitors[2])],
+        },
+    }
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: False)
+    monkeypatch.setattr(gui.display, 'monitor_layout', lambda: None)
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    app._launch(child, res, False, owner)
+    log = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    assert '/multimon' in log
+    assert '/monitors:31,44' in log
+    assert '/monitors:77' not in log
+
+
+@pytest.mark.parametrize('wayland,backend,setting,count,unsafe,multimon', [
+    (True, 'wayland', 'auto', 2, False, True),
+    (True, 'x11', 'auto', 2, False, False),
+    (False, 'x11', 'auto', 2, False, True),
+    (True, 'x11', 'on', 2, False, True),
+    (True, 'wayland', 'off', 2, False, False),
+    (True, 'wayland', 'auto', 1, False, False),
+    (True, 'wayland', 'auto', 2, True, False),
+])
+def test_gui_automatic_multimon_guard_is_xwayland_only(
+        app, tmp_path, monkeypatch, wayland, backend, setting, count, unsafe, multimon):
+    from pathlib import Path
+
+    owner = add_saved(app, 'monitor-backend', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'desktop.rdp'
+    path.write_text('enablerdsaadauth:i:0\nuse multimon:i:0\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport os, sys\n'
+                    'print(" ".join(sys.argv[1:]), flush=True)\n'
+                    'print("backend=" + os.environ["SDL_VIDEODRIVER"], flush=True)\n')
+    fake.chmod(0o755)
+    layout = [('Left', True, 0, 0, 1920, 1080),
+              ('Right', False, 1920, 0, 1920, 1080)][:count]
+    app._settings['_default'] = {'display_backend': backend, 'multimon': setting}
+    monkeypatch.delenv('AVD_MULTIMON', raising=False)
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: wayland)
+    monkeypatch.setattr(gui.display, 'monitor_layout', lambda: layout)
+    monkeypatch.setattr(gui.display, 'multimon_will_wedge', lambda monitors: unsafe)
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    app._launch(child, res, False, owner)
+    log = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    assert f'backend={backend}' in log
+    assert ('/multimon' in log.split()) == multimon
+    assert ('-multimon' in log.split()) != multimon
+    assert f'use multimon:i:{int(multimon)}' in path.read_text()
+
 
 
 def test_account_popover_contains_only_accounts_and_auth_actions(app):

@@ -235,7 +235,7 @@ override it, the easiest way is right inside the app.
 #### In-app settings (no terminal, remembered per workspace)
 
 - **Per workspace:** right-click a workspace tile → set its **Display scale**,
-  **Monitors** (single / all / automatic), **Server certificate**, **Session
+  **Monitors** (single / all / selected / automatic), **Server certificate**, **Session
   authentication**, **Shared folder**, **Client shortcuts**, and any **Advanced
   flags** — plus, on a **RemoteApp** tile only, **Open RemoteApp as**. These are
   remembered per resource, so a RemoteApp and a full Desktop can differ.
@@ -251,6 +251,12 @@ TCP connection establishment and RDP activation. This gives slow initial
 RemoteApp sessions time to start; a warmed session may connect much faster.
 Set `/timeout:<milliseconds>` in Advanced flags to override the GUI default.
 You can still cancel a connection rather than wait for the deadline.
+
+**Selected monitors.** Pick **Monitors → Selected monitors** to choose screens
+from a diagram of the current physical arrangement. The app uses FreeRDP's real
+SDL monitor IDs rather than GTK's enumeration order. Selections are cached by
+connector/name, effective geometry/orientation, and arrangement, so laptop-only and
+docked layouts retain separate choices and reconnect safely if SDL IDs change.
 
 **Server certificate (verify / don't verify).** By default the app **verifies
 the session host's certificate**, pinning it on first connect (FreeRDP's
@@ -505,8 +511,12 @@ Both methods write the same setting.
 | `AVD_BROWSER_SIGNIN` | Force system-browser sign-in on (`1`/`on`) or off (`0`/`off`), overriding the **Use the system browser to sign in** toggle. Needed for smart card / certificate (CBA) tenants. |
 | `AVD_SCHEME_SIGNIN` | On **sovereign clouds** both the *feed* and the *connection-time* sign-in already capture via the broker-redirect OS handler with no copy/paste; this flag is not needed there. `1`/`on` forces that same no-paste capture on **commercial** (both legs) — useful if a firewall blocks the loopback port, or to test the chain. For the connection leg the app hands FreeRDP the token it already holds (skipping the gateway prompt) and auto-catches the session-host redirect. |
 
-Connections are launched over X11/XWayland (`GDK_BACKEND=x11`) because FreeRDP's
-SDL client is unstable on native Wayland; this is automatic.
+On Wayland sessions, connections use native Wayland by default. **Display
+backend** in Default connection settings can select XWayland instead. With
+**Automatic (match monitors)**, native Wayland uses the detected monitor count;
+XWayland retains the primary-display-only fallback for the legacy multi-monitor
+rendering issue (#66). **All monitors** overrides that fallback. X11 sessions
+continue using X11, and the separate unsafe-layout safeguard still applies.
 
 ## Signing in — and why you might be asked again
 
