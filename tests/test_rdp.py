@@ -203,6 +203,7 @@ def test_argv_core_flags(tmp_path):
     assert "/sec:aad" in argv
     assert "/f" in argv
     assert "-multimon" in argv
+    assert "/timeout:300000" in argv
 
 
 def test_argv_includes_user_when_upn_set(tmp_path):

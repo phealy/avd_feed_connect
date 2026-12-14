@@ -87,7 +87,10 @@ def _props(node):
     if node.get("type") == "separator":
         return {"type": GLib.Variant("s", "separator")}
     # "_" marks a mnemonic in dbusmenu labels; double it to show it literally.
-    props = {"label": GLib.Variant("s", node.get("label", "").replace("_", "__"))}
+    label = node.get("label", "").replace("_", "__")
+    if node.get("children"):
+        label += "  "
+    props = {"label": GLib.Variant("s", label)}
     if not node.get("enabled", True):
         props["enabled"] = GLib.Variant("b", False)
     if node.get("children"):
@@ -114,6 +117,7 @@ class TrayIcon:
         self._on_availability = on_availability
         self._tooltip = ""
         self._revision = 1
+        self._next_id = 1
         self._nodes = {0: {"label": "", "children": []}}  # id → item; 0 is the root
         self._children = {0: []}                          # id → child ids
         self._reg_ids = []
@@ -179,13 +183,15 @@ class TrayIcon:
 
     def set_menu(self, items):
         """Replace the whole menu and tell the host to re-read it."""
+        if items == self._nodes[0]["children"]:
+            return
         self._nodes = {0: {"label": "", "children": items}}
         self._children = {0: []}
-        next_id = [1]
 
         def add(parent, node):
-            nid = next_id[0]
-            next_id[0] += 1
+            # Hosts retain QAction caches and may deliver clicks from an old layout.
+            nid = self._next_id
+            self._next_id += 1
             self._nodes[nid] = node
             self._children[nid] = []
             self._children[parent].append(nid)
@@ -254,7 +260,9 @@ class TrayIcon:
         if method == "GetLayout":
             parent, depth, names = args
             if parent not in self._nodes:
-                parent = 0
+                invocation.return_dbus_error("com.canonical.dbusmenu.Error.InvalidMenu",
+                                             "menu item no longer exists")
+                return
             invocation.return_value(GLib.Variant(
                 "(u(ia{sv}av))", (self._revision, self._layout(parent, depth, names))))
         elif method == "GetGroupProperties":
@@ -280,9 +288,11 @@ class TrayIcon:
             for e in events:
                 self._event(e[0], e[1])
         elif method == "AboutToShow":
-            invocation.return_value(GLib.Variant("(b)", (False,)))
+            invocation.return_value(GLib.Variant("(b)", (args[0] in self._nodes,)))
         elif method == "AboutToShowGroup":
-            invocation.return_value(GLib.Variant("(aiai)", ([], [])))
+            invocation.return_value(GLib.Variant("(aiai)", (
+                [nid for nid in args[0] if nid in self._nodes],
+                [nid for nid in args[0] if nid not in self._nodes])))
         else:
             invocation.return_dbus_error("org.freedesktop.DBus.Error.UnknownMethod", method)
 

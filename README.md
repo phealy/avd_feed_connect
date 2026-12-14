@@ -71,6 +71,27 @@ workspace changes that account's resource preferences. The CLI uses the
 selected saved account; `logout` clears that account's credentials and profile.
 A combined view of all accounts is deferred to a later release.
 
+## RemoteApp and desktop launchers and pinned icons
+
+Right-click a resource tile and choose **Add app launcher…**. For RemoteApps,
+open the app first, select its corresponding running window and confirm **OK**;
+**Cancel** creates nothing. Find the new entry in your desktop's application
+launcher and use **Pin to Taskbar**. Its native window identity matches the
+saved entry on subsequent launches, including after reconnecting.
+
+Desktop launchers need no running-window selection and can be created before
+connecting. Each desktop uses a stable account-and-resource-specific native
+window identity, including all its monitor windows, rather than the main
+launcher identity. Already-open desktop windows require a fresh connection.
+Explicit Advanced `/wm-class` overrides still take precedence over this default.
+
+Entries include the account and workspace and target that exact resource.
+The same Windows app from different accounts or connection sources has separate
+identities. Two aliases exposing the same Windows identity within one shared
+source cannot have independent groups; conflicting launcher mappings are refused.
+Launchers contain resource identifiers, not credentials, and use the normal
+sign-in and shared-connection paths. Removing an account invalidates its launchers.
+
 ## Silent connection sign-in
 
 FreeRDP's `/sec:aad` needs a fresh, proof-of-possession session-host token at
@@ -104,10 +125,18 @@ whole class of blank/second-window bugs the bundled FreeRDP webview could hit.
 
 ## Tray icon
 
+**Active connections** lists only connected, running apps and desktops across
+accounts, with **Activate** and **Disconnect** actions. Apps and desktops also
+offer **Add app launcher…**; RemoteApps require running-window selection.
+
+Right-click a resource tile for the same connection actions plus **Settings**.
+**Add app launcher…** is available here instead of inside Settings; open a
+RemoteApp first so you can select its running window. Desktops need not be open.
+
 The app puts an icon in the system tray. Right-click it for every resource,
 grouped by workspace (`●` = connected), each with a submenu:
 **Connect**, **Connect (windowed)** (a resizable window instead of full
-screen), or — for a running session — **Focus window** and **Disconnect**.
+screen), or — for a running session — **Activate** and **Disconnect**.
 Left-click shows the main window. **Quit** from the tray menu exits.
 
 When you connect from the tray with the app hidden, there's a short quiet gap:
@@ -132,6 +161,13 @@ the options are greyed out, closing the window quits, and the app always starts
 with its window. **Focus window** is a request to the window
 manager; on Hyprland it needs `misc:focus_on_activate = true`. Set
 `AVD_TRAY=0` to turn the tray off.
+
+## Known Teams preview issue
+
+With Teams optimization enabled, the Devices settings camera preview can overlap
+the Devices heading or small title-bar areas. This is a known cosmetic issue in
+the embedded video path; it does not prevent using the camera or making calls.
+No clipping fix is claimed.
 
 ## The bundled FreeRDP
 
@@ -266,6 +302,12 @@ override it, the easiest way is right inside the app.
 Precedence is: a workspace's own setting → your Default settings → automatic
 detection. (Environment variables, below, override even these — for scripting.)
 
+**Connection timeout.** GUI and CLI connections allow up to **300 seconds** for
+TCP connection establishment and RDP activation. This gives slow initial
+RemoteApp sessions time to start; a warmed session may connect much faster.
+Set `/timeout:<milliseconds>` in Advanced flags to override the GUI default.
+You can still cancel a connection rather than wait for the deadline.
+
 **Selected monitors.** Pick **Monitors → Selected monitors** to choose screens
 from a diagram of the current physical arrangement. The app uses FreeRDP's real
 SDL monitor IDs rather than GTK's enumeration order. Selections are cached by
@@ -285,18 +327,15 @@ blocking you. (Scripting override: `AVD_CERT=ignore` or `AVD_CERT=verify`.)
 
 **Open RemoteApp as (app window / full desktop).** A **RemoteApp** tile is a
 single published app (e.g. a line-of-business tool) rather than a full desktop.
-The bundled SDL client's RemoteApp/RAIL window integration is limited and the app
-window may never appear — the session connects, shows "Loading", and then looks
-stuck or drops. If that happens, right-click that tile → **Settings** → set
+The bundled SDL client implements RemoteApp/RAIL windows, although upstream marks
+that support experimental. A slow initial host login can time out before any
+app window appears; the longer connection timeout above addresses that wait.
+For persistent app-window problems, right-click that tile → **Settings** → set
 **Open RemoteApp as → Full desktop**. The app then connects to the host's
 **whole desktop** so you can launch the published app from inside it, the way a
 desktop tile works.
 
-*Why this route.* True single-window RemoteApp (RAIL) rendering needs a client
-that can draw remote app windows on their own; the bundled SDL FreeRDP marks its
-RAIL support experimental and, in practice, draws no window for these tiles, so
-the session just hangs. Rather than ship a heavier RAIL-capable client to
-everyone for one edge case, this option sidesteps RAIL entirely: it rewrites only
+*Why this route.* This optional fallback sidesteps RAIL entirely: it rewrites only
 that session's downloaded `.rdp` to request a full desktop instead of a published
 app, while keeping the RemoteApp's routing info (`RemoteApplicationProgram` and
 `loadbalanceinfo`, which Azure Virtual Desktop's endpoint resolver still requires)
@@ -312,6 +351,57 @@ intact so AVD can broker the host. It applies to that one RemoteApp tile only, i
 > grant desktop access (or a RAIL-capable client).
 
 (Scripting override: `AVD_REMOTEAPP=desktop`.)
+
+**RemoteApp resizing and tray icons.** RemoteApp desktop sizing covers all local
+monitors in native display pixels rather than Wayland logical dimensions,
+regardless of the monitor selection used for full-desktop connections.
+Automatic display scaling retains fractional values such as 150%.
+Custom SDL resize
+handles have been removed; window resizing uses the existing RemoteApp path.
+On KDE, Meta (Windows key) plus right-button drag anywhere inside the window
+resizes it when the standard KWin mouse binding is enabled.
+Windows RemoteApp notification icons are exported to the desktop's
+StatusNotifier tray host (KDE, Waybar, or GNOME with an AppIndicator extension).
+Click and right-click events are forwarded to Windows, not a local Teams
+process. Teams' Windows settings still control whether closing or minimizing
+keeps it running in the tray. A server that does not send notification-icon
+orders, or a desktop without a tray host, cannot show those icons.
+Tray activation uses the desktop's Wayland activation token when supplied.
+Notification icons also fill missing window icons, without replacing an
+explicit Windows window icon. On desktops supporting layer-shell and logical
+output metadata (including KDE), tray menus are anchored near the clicked icon
+and clamped to its output, independently of their Windows input coordinates.
+These menus use on-demand focus, not an exclusive keyboard grab. Other Wayland
+desktops retain the standalone borderless, unanchored fallback.
+
+RemoteApp taskbar icons retain the Windows application icon with an AVD Feed +
+Connect badge in the lower-right corner. Notification tray icons are unchanged.
+Redirected camera and meeting video is composed into its owning RemoteApp
+window, rather than the hidden full-desktop window, with the supplied visibility
+regions and transparency preserved.
+
+**Live-testing limitation.** Native-pixel sizing, minimize/restore, tray-menu
+display, taskbar identity, shared connections and resizing have passed live
+Teams RemoteApp testing. RemoteApp video and badged icons need live confirmation.
+The `.10` menu placement and `.11` all-monitor coverage changes still need
+live confirmation; automated regressions are not an end-to-end guarantee.
+Closing the launcher now hides it while
+sessions are running or connecting, even without opting into close-to-tray.
+Reopening the launcher shows it again; explicit **Quit** still exits.
+
+**Shared RemoteApp connections.** Apps from the same account, host pool, and
+authentication context reuse one FreeRDP connection. Launching another app
+does not create a replacement session or disconnect the first app.
+The first connection's display and device settings apply to all its apps;
+**Disconnect** on any associated tile disconnects them all. Cancelling a
+pending additional launch does not disconnect apps already running, although
+an app whose launch command has already reached Windows may still appear.
+Separate accounts and host pools remain isolated; full-desktop connections
+are unchanged. Advanced `/app:` overrides are rejected rather than launching
+the wrong app. The existing command pipe accepts launch requests up to 1024
+UTF-8 bytes; oversized requests fail without replacing an active connection.
+Connection reuse has automated protocol and lifecycle coverage but still
+requires live host-pool confirmation.
 
 **Shared folder (off / home / custom).** Redirects a local directory into the
 remote session so it appears under **This PC** as a `\\tsclient\…` drive —

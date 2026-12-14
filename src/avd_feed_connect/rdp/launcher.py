@@ -18,6 +18,8 @@ from .security import resolve_security
 from .resources import (set_rdp_dynamic_resolution, set_rdp_multimon,
                         set_rdp_drivestoredirect)
 
+DEFAULT_CONNECTION_TIMEOUT_MS = 300000
+
 
 def session_log_path(output_dir, prefix):
     """Name one connection log without reusing earlier sessions' paths."""
@@ -215,7 +217,8 @@ def drive_redirect_args(rdp_path, mode, share_path="", extra=""):
 def build_argv(sdl, path, upn):
     """Assemble the sdl-freerdp command line for a full-screen CLI connection."""
     decision = resolve_security(path)
-    argv = [sdl, path, f"/gateway:{config.gateway_arg()}", f"/sec:{decision.mode}"]
+    argv = [sdl, path, f"/gateway:{config.gateway_arg()}", f"/sec:{decision.mode}",
+            f"/timeout:{DEFAULT_CONNECTION_TIMEOUT_MS}"]
     if decision.mode == "nla":
         argv.append("/d:")
     if config.azure_arg():  # sovereign cloud: point AAD at its Entra via /azure

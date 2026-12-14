@@ -72,6 +72,303 @@ def add_saved(app, tenant, email):
     return owner
 
 
+@pytest.mark.skipif(os.environ.get('GDK_BACKEND') != 'broadway',
+                    reason='requires an isolated Broadway display')
+@pytest.mark.parametrize('hidden', ['overlay', 'window'])
+def test_connection_spinner_animates_after_remapping(app, hidden):
+    owner = add_saved(app, 'spinner', 'test@example.test')
+    app._select_account(owner.id)
+    app.win.present()
+    app._set_connecting('same', 'Test desktop', True, owner)
+
+    def wait(milliseconds):
+        loop = GLib.MainLoop()
+        GLib.timeout_add(milliseconds, lambda: (loop.quit(), False)[1])
+        loop.run()
+
+    def animation_frames():
+        wait(200)
+        assert app._connect_spinner.get_mapped()
+        paintable = Gtk.WidgetPaintable.new(app._connect_spinner)
+        frames = []
+        handler = paintable.connect('invalidate-contents', lambda *_: frames.append(True))
+        try:
+            wait(600)
+        finally:
+            paintable.disconnect(handler)
+        return len(frames)
+
+    assert animation_frames() > 3
+    for _ in range(2):
+        if hidden == 'overlay':
+            app._set_connecting('same', 'Test desktop', False, owner)
+            drain()
+            app._set_connecting('same', 'Test desktop', True, owner)
+        else:
+            app.win.set_visible(False)
+            drain()
+            app.win.present()
+        drain()
+        assert animation_frames() > 3
+
+
+@pytest.mark.parametrize('mapped', [False, True])
+def test_detect_displays_retains_fractional_scale(app, monkeypatch, mapped):
+    from types import SimpleNamespace
+
+    monitor = SimpleNamespace(
+        get_geometry=lambda: SimpleNamespace(x=0, y=0, width=1920, height=1200),
+        get_connector=lambda: 'eDP-1', get_scale_factor=lambda: 2,
+        get_scale=lambda: 1.5)
+    monitors = SimpleNamespace(
+        get_n_items=lambda: 1, get_item=lambda index: monitor, connect=lambda *args: None)
+    native_display = SimpleNamespace(
+        get_monitors=lambda: monitors, get_monitor_at_surface=lambda surface: monitor)
+    monkeypatch.setattr(gui.Gdk.Display, 'get_default', lambda: native_display)
+    monkeypatch.setattr(app.win, 'get_mapped', lambda: mapped)
+    monkeypatch.setattr(app.win, 'get_surface', lambda: object())
+    monkeypatch.setattr(app.win, 'get_scale_factor', lambda: 2)
+    app._detect_displays()
+    assert app._scale == 1.5
+
+
+@pytest.mark.parametrize('setting,override,expected', [
+    ('auto', None, '150'), ('125', None, '125'), ('125', '175', '175'),
+])
+def test_gui_launch_preserves_fractional_auto_scale_and_overrides(
+        app, tmp_path, monkeypatch, setting, override, expected):
+    from pathlib import Path
+
+    owner = add_saved(app, 'fractional-scale', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'desktop.rdp'
+    path.write_text('enablerdsaadauth:i:0\nuse multimon:i:0\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport os, sys\n'
+                    'assert "AVD_REMOTEAPP_ICON_BADGE" not in os.environ\n'
+                    'print(" ".join(sys.argv[1:]), flush=True)\n')
+    fake.chmod(0o755)
+    app._scale = 1.5
+    app._settings['_default'] = {'scale': setting, 'multimon': 'off'}
+    monkeypatch.delenv('AVD_SCALE', raising=False)
+    monkeypatch.delenv('AVD_REMOTEAPP_ICON_BADGE', raising=False)
+    if override is not None:
+        monkeypatch.setenv('AVD_SCALE', override)
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    app._launch(child, res, False, owner)
+    log = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    assert f'/scale-desktop:{expected}' in log.split()
+
+
+@pytest.mark.parametrize('outcome', [
+    'success', 'concurrent', 'reject', 'cancel', 'ended', 'pty_retry', 'popen_retry',
+])
+def test_remoteapps_share_one_native_process_and_cleanup(
+        app, tmp_path, monkeypatch, outcome):
+    from pathlib import Path
+    import threading
+    import time
+    from avd_feed_connect.rdp.remoteapps import RemoteAppConnection
+
+    owner = add_saved(app, 'shared-remoteapp', 'test@example.test')
+    owner.resources = [
+        {'id': name, 'title': name, 'type': 'RemoteApp', 'tenant': 'test'}
+        for name in ('first', 'second')]
+    app._select_account(owner.id)
+    first, second = [app._child_for(res['id'], owner) for res in owner.resources]
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    for res in owner.resources:
+        (tmp_path / (res['id'] + '.rdp')).write_text(
+            'full address:s:host.example.test\nloadbalanceinfo:s:pool\n'
+            'enablerdsaadauth:i:0\nremoteapplicationmode:i:1\n'
+            f'remoteapplicationprogram:s:||{res["id"]}\n')
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    monkeypatch.setenv('TEST_LAUNCH_OUTCOME', outcome)
+    fake = tmp_path / 'client'
+    fake.write_text(
+        '#!/usr/bin/python3\n'
+        'import json, os, select, time\n'
+        'badge = os.environ.get("AVD_REMOTEAPP_ICON_BADGE", "")\n'
+        'assert os.path.isfile(badge)\n'
+        'with open(badge, "rb") as image:\n'
+        '    assert image.read(2) == b"BM"\n'
+        'root = os.environ["XDG_RUNTIME_DIR"]\n'
+        'path = root + "/freerdp-rail-v1-" + "a" * 64 + ".fifo"\n'
+        'os.mkfifo(path, 0o600)\n'
+        'reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)\n'
+        'held = os.open(path, os.O_WRONLY | os.O_NONBLOCK)\n'
+        'print("[rail_ipc_start]: RAIL launch FIFO available at " + path, flush=True)\n'
+        'if os.environ["TEST_LAUNCH_OUTCOME"] == "concurrent":\n'
+        '    while not os.path.exists(root + "/start"):\n'
+        '        time.sleep(.005)\n'
+        'print("[server_execute_result]: RDIAG execute sequence=1 result=0", flush=True)\n'
+        'print("Logon Info", flush=True)\n'
+        'while True:\n'
+        '    select.select([reader], [], [], 5)\n'
+        '    try:\n'
+        '        data = os.read(reader, 1024)\n'
+        '    except BlockingIOError:\n'
+        '        continue\n'
+        '    with open(root + "/command.tmp", "w") as output:\n'
+        '        json.dump(json.loads(data), output)\n'
+        '    os.rename(root + "/command.tmp", root + "/received.json")\n'
+        '    result = 5 if os.environ["TEST_LAUNCH_OUTCOME"] == "reject" else 0\n'
+        '    if os.environ["TEST_LAUNCH_OUTCOME"] != "cancel":\n'
+        '        print("[server_execute_result]: RDIAG execute sequence=2 result="'
+        ' + str(result), flush=True)\n')
+    fake.chmod(0o755)
+    app._settings['_default'] = {'multimon': 'off'}
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp',
+                        lambda token, res: str(tmp_path / (res['id'] + '.rdp')))
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    errors = []
+    monkeypatch.setattr(app, '_error', errors.append)
+    spawned = []
+    acknowledged, resume = threading.Event(), threading.Event()
+    real_launch = RemoteAppConnection.launch
+
+    def launch(connection, *args, **kwargs):
+        result = real_launch(connection, *args, **kwargs)
+        if outcome == 'ended':
+            acknowledged.set()
+            assert resume.wait(5)
+        return result
+    monkeypatch.setattr(RemoteAppConnection, 'launch', launch)
+    real_popen = gui.subprocess.Popen
+    real_openpty = gui.pty.openpty
+    failed = []
+
+    def openpty():
+        if outcome == 'pty_retry' and not failed:
+            failed.append(True)
+            raise OSError('Synthetic PTY failure')
+        return real_openpty()
+    monkeypatch.setattr(gui.pty, 'openpty', openpty)
+
+    def popen(*args, **kwargs):
+        if outcome == 'popen_retry' and not failed:
+            failed.append(True)
+            raise OSError('Synthetic process startup failure')
+        process = real_popen(*args, **kwargs)
+        spawned.append(process)
+        return process
+    monkeypatch.setattr(gui.subprocess, 'Popen', popen)
+    workers = []
+
+    def start(child):
+        worker = threading.Thread(
+            target=app._launch, args=(child, child._res, False, owner), daemon=True)
+        workers.append(worker)
+        worker.start()
+        return worker
+
+    def wait(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert predicate()
+
+    try:
+        if outcome in ('pty_retry', 'popen_retry'):
+            startup = start(first)
+            startup.join(5)
+            assert not startup.is_alive()
+            assert not owner.remoteapps._connections
+        start(first)
+        wait(lambda: getattr(first, '_remoteapp_connection', None) is not None
+             and first._proc is not None
+             and (outcome == 'concurrent' or first._remoteapp_connection._ready))
+        process = first._proc
+        second_worker = start(second)
+        if outcome == 'concurrent':
+            wait(lambda: getattr(second, '_remoteapp_connection', None)
+                 is first._remoteapp_connection)
+            (tmp_path / 'start').touch()
+        wait(lambda: (tmp_path / 'received.json').exists())
+        if outcome == 'cancel':
+            app._cancel_connection(second, second._res, owner, second._attempt)
+        if outcome == 'ended':
+            assert acknowledged.wait(5)
+            process.terminate()
+            process.wait(timeout=5)
+            workers[0].join(5)
+            assert not workers[0].is_alive()
+            resume.set()
+        second_worker.join(5)
+        assert not second_worker.is_alive()
+        drain()
+        assert len(spawned) == 1
+        if outcome == 'ended':
+            assert first._proc is None and second._proc is None
+            assert not errors
+            assert not second.has_css_class('state-connected')
+            return
+        assert process.poll() is None
+        assert first._proc is process
+        assert first._attempt.active()
+        assert second._proc is (
+            process if outcome in ('success', 'concurrent', 'pty_retry', 'popen_retry') else None)
+        assert len(errors) == (1 if outcome in ('reject', 'pty_retry', 'popen_retry') else 0)
+        assert json.loads((tmp_path / 'received.json').read_text())['program'] == '||second'
+        assert getattr(second, '_ptym', None) is None
+    finally:
+        resume.set()
+        owner.remoteapps.close()
+        for process in spawned:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
+    drain()
+    assert first._proc is None and second._proc is None
+
+
+@pytest.mark.parametrize('running,launching,tray_setting,tray_available,hidden', [
+    (True, False, False, False, True),
+    (False, True, False, False, True),
+    (True, False, False, True, True),
+    (False, False, False, True, False),
+    (False, False, True, False, False),
+    (False, False, True, True, True),
+])
+def test_close_preserves_active_sessions_without_changing_idle_policy(
+        app, running, launching, tray_setting, tray_available, hidden):
+    from types import SimpleNamespace
+    current = add_saved(app, 'a', 'a@example.com')
+    background = add_saved(app, 'b', 'b@example.com')
+    app._select_account(current.id)
+    background.tiles['same'] = SimpleNamespace(
+        _launching=launching, _proc=SimpleNamespace(poll=lambda: None if running else 0))
+    app._settings['_close_to_tray'] = tray_setting
+    app._tray = SimpleNamespace(available=tray_available)
+    assert app._on_close_request(app.win) is hidden
+    if hidden:
+        assert not app.win.get_visible()
+        app._show_window()
+        assert app.win.get_visible()
+
+
+def test_explicit_tray_quit_still_exits_with_active_sessions(app, monkeypatch):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'a', 'a@example.com')
+    owner.tiles['same'] = SimpleNamespace(
+        _launching=False, _proc=SimpleNamespace(poll=lambda: None))
+    quits = []
+    monkeypatch.setattr(app, 'quit', lambda: quits.append(True))
+    app._on_tray_action(('quit',))
+    assert quits == [True]
+
+
 def response(tenant, email):
     claims = {'tid': tenant, 'oid': 'user', 'preferred_username': email}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
@@ -488,6 +785,42 @@ def test_edge_auth_browser_is_closed_on_cancel_and_success(
     assert (app.current is owner) == (outcome != 'signout')
 
 
+@pytest.mark.parametrize('flow', ['feed', 'connection'])
+@pytest.mark.parametrize('browser', ['system', 'edge-stable', 'edge-beta'])
+def test_signin_tab_hint_only_for_actual_system_browser(app, monkeypatch, flow, browser):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'browser-notice', 'test@example.test')
+    app._select_account(owner.id)
+    monkeypatch.setattr(gui.config, 'CLOUD', 'usgov')
+    notices, closed = [], []
+    monkeypatch.setattr(app, '_toast', notices.append)
+    monkeypatch.setattr(app, '_browser_exchange', lambda *_: None)
+    monkeypatch.setattr(app, '_selected_signin_browser', lambda **_: browser)
+    monkeypatch.setattr(app, '_warn_unavailable_browser', lambda: None)
+
+    def launch(actual, url, box):
+        if actual != 'system':
+            box[0] = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setattr(app, '_launch_auth_browser', launch)
+    if flow == 'feed':
+        app._browser_signin(owner, browser)
+        state = app._pending_scheme[0]
+        # A settings change must not change the browser used by this attempt.
+        app._settings['_signin_browser'] = 'system' if browser != 'system' else 'edge-stable'
+        assert app._deliver_scheme_code(
+            'ms-appx-web://test?code=synthetic&state=' + state)
+    else:
+        monkeypatch.setattr(app, '_scheme_connect', lambda *_: True)
+        app._resolve_aad_browser(-1, 'https://example.test/synthetic', owner.resources[0], owner)
+        app._settings['_signin_browser'] = 'system' if browser != 'system' else 'edge-stable'
+        assert app._deliver_scheme_conn('ms-appx-web://test?code=synthetic')
+    drain()
+    assert notices == [
+        "Signed in. You can close the browser tab that's still loading."
+        if browser == 'system' else "Signed in"]
+    assert closed == ([] if browser == 'system' else [True])
+
+
 def test_unowned_edge_profile_shows_close_or_choose_message(
         app, monkeypatch):
     owner = add_saved(app, 'edge-in-use', 'test@example.test')
@@ -588,6 +921,115 @@ def test_tray_connects_unselected_saved_account_without_switching(app, monkeypat
     app._on_tray_action(('connect', b.id, 'same'))
     assert activated == [b.id]
     assert app.current is a
+
+
+def test_desktop_launcher_action_works_for_idle_unselected_account(app, monkeypatch):
+    first = add_saved(app, 'launcher-first', 'one@example.test')
+    second = add_saved(app, 'launcher-second', 'two@example.test')
+    app._select_account(second.id)
+    app._select_account(first.id)
+    created = []
+    monkeypatch.setattr(app, '_add_app_launcher',
+                        lambda resource, owner: created.append((owner.id, resource['id'])))
+    app._on_tray_action(('add-launcher', second.id, 'same'))
+    assert created == [(second.id, 'same')]
+    assert app.current is first
+
+
+@pytest.mark.parametrize('action', ['focus', 'disconnect', 'add-launcher', 'settings'])
+def test_active_tray_actions_keep_owner_and_ignore_stale_accounts(app, monkeypatch, action):
+    from types import SimpleNamespace
+    a, b = add_saved(app, 'active-a', 'one@example.test'), add_saved(app, 'active-b', 'two@example.test')
+    app._select_account(b.id)
+    child = app._child_for('same', b)
+    child._res['type'] = 'RemoteApp'
+    child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+    app._select_account(a.id)
+    other = app._child_for('same', a)
+    other._proc = SimpleNamespace(pid=654321, poll=lambda: None)
+    calls = []
+    monkeypatch.setattr(gui.x11focus, 'focus_pid', lambda pid: calls.append(('focus', pid)) or True)
+    monkeypatch.setattr(gui.os, 'killpg', lambda pid, sig: calls.append(('disconnect', pid)))
+    monkeypatch.setattr(app, '_add_app_launcher',
+                        lambda resource, owner: calls.append(('add-launcher', owner.id, resource['id'])))
+    monkeypatch.setattr(app, '_open_settings',
+                        lambda resource, owner: calls.append(('settings', owner.id, resource['id'])))
+    app._on_tray_action((action, b.id, 'same'))
+    assert calls == ([(action, b.id, 'same')] if action in ('add-launcher', 'settings')
+                     else [(action, 123456)])
+    app._on_tray_action((action, 'missing-account', 'same'))
+    child._proc.poll = lambda: 0
+    app._on_tray_action((action, b.id, 'same'))
+    assert len(calls) == (2 if action == 'settings' else 1)
+    assert app.current is a
+
+
+@pytest.mark.parametrize('running', [False, True])
+def test_tile_context_menu_matches_tray_and_keeps_settings_separate(app, monkeypatch, running):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'context', 'one@example.test')
+    owner.resources[0]['type'] = 'RemoteApp'
+    app._select_account(owner.id)
+    child = app._child_for('same', owner)
+    if running:
+        child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+        app._set_tile_state('same', 'state-connected', owner)
+    app.win.present()
+    drain()
+    calls = []
+    monkeypatch.setattr(app, '_on_tray_action', calls.append)
+    controllers = child.observe_controllers()
+    gesture = next(controllers.get_item(index) for index in range(controllers.get_n_items())
+                   if isinstance(controllers.get_item(index), Gtk.GestureClick)
+                   and controllers.get_item(index).get_button() == 3)
+    gesture.emit('pressed', 1, 10.0, 10.0)
+    drain()
+    pop = child._context_menu
+    buttons = [widget for widget in descendants(pop) if isinstance(widget, Gtk.Button)]
+    assert [button.get_label() for button in buttons] == (
+        ['Activate', 'Disconnect', 'Add app launcher…', 'Settings'] if running else
+        ['Connect', 'Connect (windowed)', 'Add app launcher…', 'Settings'])
+    assert buttons[-2].get_sensitive() == running
+    buttons[-1].emit('clicked')
+    drain()
+    assert calls == [('settings', owner.id, 'same')]
+    assert child._context_menu is None
+    app._open_settings(child._res, owner)
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_transient_for() is app.win and window.get_modal())
+    try:
+        assert 'Add app launcher…' not in labels(dialog.get_child())
+    finally:
+        dialog.destroy()
+
+
+def test_tray_refresh_exports_live_sessions_even_when_account_is_not_selected(app):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'active-owner', 'one@example.test')
+    owner.resources.append({'id': 'app', 'title': 'App', 'type': 'RemoteApp'})
+    other = add_saved(app, 'other-owner', 'two@example.test')
+    app._select_account(owner.id)
+    for rid in ('same', 'app'):
+        child = app._child_for(rid, owner)
+        child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+        app._set_tile_state(rid, 'state-connected', owner)
+    app._select_account(other.id)
+    menus = []
+    app._tray = SimpleNamespace(set_menu=menus.append, set_tooltip=lambda text: None)
+    try:
+        drain()
+        app._tray_refresh()
+        menu = menus[-1]
+        assert len(menu[0]['children']) == 2
+        assert [node['children'][0]['action'] for node in menu[0]['children']] == [
+            ('focus', owner.id, 'same'), ('focus', owner.id, 'app')]
+        assert sum(node.get('action') == ('quit',) for node in menu) == 1
+        owner.tiles['same']._proc.poll = lambda: 0
+        app._tray_refresh()
+        assert len(menus[-1][0]['children']) == 1
+        assert app.current is other
+    finally:
+        app._tray = None
 
 
 def test_settings_popover_keeps_general_options_separate(app):
@@ -1483,7 +1925,8 @@ def test_authentication_remembered_only_after_logon_and_account_scoped(app):
 @pytest.mark.parametrize('override', ['aad', 'nla'])
 @pytest.mark.parametrize('teams', [False, True])
 @pytest.mark.parametrize('backend', ['wayland', 'x11'])
-def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkeypatch, override, teams, backend):
+@pytest.mark.parametrize('timeout_override', [None, '/timeout:120000'])
+def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkeypatch, override, teams, backend, timeout_override):
     from pathlib import Path
     owner = add_saved(app, 'auth-test', 'test@example.test')
     app._select_account(owner.id)
@@ -1507,7 +1950,8 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     monkeypatch.setattr(app, '_teams_plugin_available', lambda: True)
     app._settings['_teams_redir'] = teams
     app._settings['_default'] = {'display_backend': backend}
-    owner.resource_settings[res['id']] = {'extra_args': '/sec:nla /gfx'}
+    owner.resource_settings[res['id']] = {
+        'extra_args': '/sec:nla /gfx' + (f' {timeout_override}' if timeout_override else '')}
     app._launch(child,res,False,owner)
     logs=list(Path(owner.client.output_dir).glob('session_*.log'))
     assert len(logs)==1
@@ -1521,6 +1965,9 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     assert ('/dvc:teams-redir' in text) == teams
     assert ('+geometry' in text) == teams
     assert '-sdl-connection-dialog' in text
+    assert '/wm-class:' + gui.desktop_identity(owner.id, res['id']) in text.split()
+    assert [arg for arg in text.split() if arg.startswith('/timeout:')] == (
+        ['/timeout:300000'] + ([timeout_override] if timeout_override else []))
 
 
 @pytest.mark.parametrize('token', ['private-session-token', None])
@@ -1535,7 +1982,9 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     fake = tmp_path / 'client'
     fake.write_text(
         '#!/usr/bin/python3\n'
-        'import json, os, socket\n'
+        'import json, os, socket, sys\n'
+        'print("azure-options=" + json.dumps([arg for arg in sys.argv[1:] '
+        'if arg.startswith("/azure:")]), flush=True)\n'
         'with socket.socket(socket.AF_UNIX) as s:\n'
         ' s.settimeout(3)\n'
         ' s.connect(os.environ["AVD_AAD_AUTH_SOCKET"])\n'
@@ -1565,10 +2014,128 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     app._launch(child, res, False, owner)
     drain()
     text = next(Path(owner.client.output_dir).glob('session_*.log')).read_text()
+    azure = json.loads(next(line.partition("azure-options=")[2]
+                            for line in text.splitlines() if line.startswith("azure-options=")))
+    assert len(azure) == 1
+    assert "avd-access:" in azure[0]
+    assert "auth-helper:" in azure[0]
+    if os.environ.get("AVD_TEST_FREERDP"):
+        import ctypes
+        library = ctypes.CDLL("libfreerdp-client3.so.3")
+        library.freerdp_settings_new.argtypes = [ctypes.c_uint32]
+        library.freerdp_settings_new.restype = ctypes.c_void_p
+        library.freerdp_settings_free.argtypes = [ctypes.c_void_p]
+        library.freerdp_settings_get_string.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        library.freerdp_settings_get_string.restype = ctypes.c_char_p
+        parse = library.freerdp_client_settings_parse_command_line
+        parse.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                          ctypes.POINTER(ctypes.c_char_p), ctypes.c_int]
+        parse.restype = ctypes.c_int
+        args = ["sdl-freerdp", "/v:example.invalid"] + azure
+        argv = (ctypes.c_char_p * len(args))(*(arg.encode() for arg in args))
+        settings = library.freerdp_settings_new(0)
+        assert settings
+        try:
+            assert parse(settings, len(args), argv, False) == 0
+            redirect = gui.config.azure_arg(scheme=True).split("avd-access:", 1)[1]
+            assert library.freerdp_settings_get_string(settings, 2023).decode() == redirect
+            assert library.freerdp_settings_get_string(settings, 2028).decode() == gui.__file__
+        finally:
+            library.freerdp_settings_free(settings)
     assert calls == [("host-scope", "connection-key")]
     assert ("silent-auth-ok" in text) == bool(token)
     assert bool(browser) == (token is None)
     assert "private-session-token" not in text
+
+
+@pytest.mark.parametrize('remoteapp', [False, True])
+def test_native_connection_stages_use_only_fixed_safe_messages(app, remoteapp):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'stages', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = SimpleNamespace()
+    state = {'connected': False, 'remoteapp_connection': object() if remoteapp else None}
+    app._set_connecting(res['id'], res['title'], True, owner)
+    drain()
+    prefix = ('[INFO][com.freerdp.client.sdl.remoteapp.diag] - '
+              '[sdl_OnStateChangedEventHandler]: RDIAG progress stage=')
+    expected = [
+        'Connecting to the remote host…', 'Authenticating with the remote host…',
+        'Waiting for Windows to prepare your session…', 'Configuring remote displays…',
+        'Finalizing the remote session…',
+        'Waiting for the remote application…' if remoteapp else 'Waiting for the remote desktop…',
+    ]
+    for stage, message in enumerate(expected, 1):
+        app._on_freerdp_line(child, res, -1, prefix + str(stage), state, owner)
+        drain()
+        assert app._connect_detail.get_text() == message
+    for line in (prefix + '7', prefix + '2 private=never-in-ui',
+                 '[other.logger] [sdl_OnStateChangedEventHandler]: RDIAG progress stage=2'):
+        app._on_freerdp_line(child, res, -1, line, state, owner)
+        drain()
+        assert app._connect_detail.get_text() == expected[-1]
+    app._on_freerdp_line(child, res, -1, 'Logon Info', state, owner)
+    drain()
+    app._on_freerdp_line(child, res, -1, prefix + '1', state, owner)
+    drain()
+    assert not app._connect_overlay.get_visible()
+    assert app._connect_detail.get_text() == expected[-1]
+
+
+@pytest.mark.parametrize('transport_owner', [True, False])
+def test_connected_remoteapp_can_reopen_without_replacing_transport_attempt(
+        app, monkeypatch, transport_owner):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from avd_feed_connect.rdp.attempt import ConnectionAttempt
+    owner = add_saved(app, 'reopen', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    res['type'] = 'RemoteApp'
+    child = app._child_for(res['id'], owner)
+    process = SimpleNamespace(poll=lambda: None)
+    child._proc = process
+    child._launching = transport_owner
+    original = ConnectionAttempt()
+    original.is_current = lambda: child._attempt is original
+    child._attempt = original
+    if transport_owner:
+        original.attach(process)
+    entered, release = threading.Event(), threading.Event()
+    requests, active = [], []
+
+    def launch(payload, still_active):
+        requests.append(payload)
+        active.append(still_active())
+        entered.set()
+        release.wait(5)
+
+    connection = SimpleNamespace(process=process, closed=False, launch=launch)
+    child._remoteapp_connection = connection
+    child._remoteapp_request = SimpleNamespace(payload=b'original app request')
+    app._set_tile_state(res['id'], 'state-connected', owner)
+    drain()
+    assert child._pill.get_text() == 'SESSION ACTIVE'
+    monkeypatch.setattr(app, '_launch', lambda *args: pytest.fail('must reuse the connection'))
+    try:
+        app._on_tile_activated(None, child)
+        assert entered.wait(2)
+        app._on_tile_activated(None, child)
+        assert requests == [b'original app request'] and active == [True]
+        assert child._attempt is original and original.active()
+        assert child._proc is process
+        assert not app._connect_overlay.get_visible()
+    finally:
+        release.set()
+        deadline = time.monotonic() + 2
+        while child._relaunching and time.monotonic() < deadline:
+            time.sleep(.005)
+    assert not child._relaunching
+    drain()
+    assert app._sessions[(owner.id, res['id'])] == 'connected'
+    assert child._attempt is original and original.active()
 
 
 def test_native_connection_progress_updates_existing_overlay(app):
@@ -1601,6 +2168,127 @@ def test_native_connection_progress_updates_existing_overlay(app):
     drain()
     assert app._connect_detail.get_text() == 'Retrying connection (2/10)…'
     assert not app._connect_overlay.get_visible()
+
+
+def test_remoteapp_reopen_completion_cannot_replace_disconnect_status(app):
+    from types import SimpleNamespace
+    owner = add_saved(app, "ended-reopen", "test@example.test")
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res["id"], owner)
+    connection = SimpleNamespace(closed=False, process=SimpleNamespace(poll=lambda: None))
+    child._remoteapp_connection = connection
+
+    def launch(*args):
+        connection.closed = True
+        app._set_status("Session ended", owner)
+    connection.launch = launch
+    app._reopen_remoteapp(child, res, owner, connection, SimpleNamespace(payload=b"request"))
+    drain()
+    assert app.status.get_text() == "Session ended"
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "confirm", "ended"])
+def test_app_launcher_requires_confirmation_and_explicit_running_window(app, monkeypatch, outcome):
+    import time
+    from types import SimpleNamespace
+    owner = add_saved(app, "launcher", "test@example.test")
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    res["type"] = "RemoteApp"
+    child = app._child_for(res["id"], owner)
+    windows = [
+        {"id": "first-identity", "title": "Another app"},
+        {"id": "chosen-identity", "title": "The intended app"},
+    ]
+    child._remoteapp_connection = SimpleNamespace(
+        closed=False, process=SimpleNamespace(poll=lambda: None),
+        window_identities=SimpleNamespace(windows=lambda: windows))
+    created, notices, errors = [], [], []
+    monkeypatch.setattr(gui, "launcher_icon", lambda path: b"synthetic-icon")
+    monkeypatch.setattr(gui, "install_launcher", lambda *args: created.append(args))
+    monkeypatch.setattr(app, "_toast", notices.append)
+    monkeypatch.setattr(app, "_error", errors.append)
+    app._add_app_launcher(res, owner)
+    drain()
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_title() == "Add app launcher")
+    assert dialog.get_transient_for() is None
+    widgets = list(descendants(dialog.get_child()))
+    assert any(owner.display_name in widget.get_text()
+               for widget in widgets if isinstance(widget, Gtk.Label))
+    picker = next(widget for widget in widgets if isinstance(widget, Gtk.DropDown))
+    picker.set_selected(1)
+    assert created == []
+    if outcome == "ended":
+        child._remoteapp_connection.process.poll = lambda: 0
+    button = next(widget for widget in widgets if isinstance(widget, Gtk.Button)
+                  and widget.get_label() == ("Cancel" if outcome == "cancel" else "OK"))
+    button.emit("clicked")
+    deadline = time.monotonic() + 2
+    while outcome == "confirm" and not notices and time.monotonic() < deadline:
+        drain()
+        time.sleep(.005)
+    drain()
+    if outcome == "confirm":
+        assert len(created) == 1
+        assert created[0][0] == "chosen-identity"
+        assert created[0][2:] == (owner.id, res["id"], b"synthetic-icon")
+    else:
+        assert created == []
+    assert bool(errors) == (outcome == "ended")
+    dialog.destroy()
+
+
+@pytest.mark.parametrize('outcome', ['confirm', 'cancel', 'removed'])
+def test_desktop_launcher_confirmation_needs_no_running_window(app, monkeypatch, outcome):
+    import time
+    owner = add_saved(app, 'desktop-launcher', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    created, notices, errors = [], [], []
+    monkeypatch.setattr(gui, 'launcher_icon', lambda path: b'synthetic-icon')
+    monkeypatch.setattr(gui, 'install_launcher', lambda *args: created.append(args))
+    monkeypatch.setattr(app, '_toast', notices.append)
+    monkeypatch.setattr(app, '_error', errors.append)
+    app._add_app_launcher(res, owner)
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_title() == 'Add app launcher')
+    widgets = list(descendants(dialog.get_child()))
+    assert not any(isinstance(widget, Gtk.DropDown) for widget in widgets)
+    assert created == []
+    if outcome == 'removed':
+        owner.removed = True
+    next(widget for widget in widgets if isinstance(widget, Gtk.Button)
+         and widget.get_label() == ('Cancel' if outcome == 'cancel' else 'OK')).emit('clicked')
+    deadline = time.monotonic() + 2
+    while outcome == 'confirm' and not notices and time.monotonic() < deadline:
+        drain()
+        time.sleep(.005)
+    drain()
+    assert created == ([(gui.desktop_identity(owner.id, res['id']),
+                         f'{res["title"]} — {gui.tray_menu.workspace_name(res)} ({owner.display_name})',
+                         owner.id, res['id'], b'synthetic-icon')] if outcome == 'confirm' else [])
+    assert bool(errors) == (outcome == 'removed')
+    dialog.destroy()
+
+
+def test_app_launcher_routes_to_exact_account_and_resource(app, monkeypatch):
+    from gi.repository import Gio
+    from avd_feed_connect.gui.launchers import launch_uri
+    first = add_saved(app, "source-one", "one@example.test")
+    second = add_saved(app, "source-two", "two@example.test")
+    app._select_account(first.id)
+    opened, errors = [], []
+    monkeypatch.setattr(app, "do_activate", lambda: None)
+    monkeypatch.setattr(app, "_on_tile_activated", lambda _, child: opened.append(child._account))
+    monkeypatch.setattr(app, "_error", errors.append)
+    uri = launch_uri(second.id, "same")
+    app.do_open([Gio.File.new_for_uri(uri)], 1, "")
+    assert opened == [second] and app.selected_id == second.id
+    second.removed = True
+    app.do_open([Gio.File.new_for_uri(uri)], 1, "")
+    assert opened == [second] and len(errors) == 1
 
 
 def test_connection_progress_ignores_hidden_and_cancelled_attempts(app):

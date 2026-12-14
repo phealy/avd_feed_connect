@@ -7,6 +7,7 @@ import time
 
 from ..i18n import _ as tr
 from ..accounts import claims_from_token, write_json
+from ..rdp.remoteapps import RemoteAppConnections
 from . import storage
 
 
@@ -24,6 +25,7 @@ class AccountSession:
         self.web_session = None
         self.resources, _ = storage.load_ws_cache(directory)
         self.tiles = {}
+        self.remoteapps = RemoteAppConnections()
         self.pending_launch = None
         self.removed = False
         try:
@@ -159,3 +161,4 @@ class AccountSession:
             self.pending_launch = None
             self.token = None
             self.client.clear_token_cache()
+        self.remoteapps.close()

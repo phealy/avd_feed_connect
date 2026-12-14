@@ -241,6 +241,7 @@ modules:
           - patches/freerdp-0003-sdl-mapped-renderer-clipping.patch
           - patches/freerdp-0004-aad-auth-helper-token.patch
           - patches/freerdp-0005-sdl-argb32-bitmaps.patch
+          - patches/freerdp-0006-sdl-remoteapp-interactions.patch
 
   # ---- Teams call-optimization add-in (freerdp-teams-redir) --------------
   # Unofficial FreeRDP 3 DVC plugin: runs Teams call media on the LOCAL
