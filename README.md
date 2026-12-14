@@ -246,6 +246,12 @@ override it, the easiest way is right inside the app.
 Precedence is: a workspace's own setting → your Default settings → automatic
 detection. (Environment variables, below, override even these — for scripting.)
 
+**Connection timeout.** GUI and CLI connections allow up to **300 seconds** for
+TCP connection establishment and RDP activation. This gives slow initial
+RemoteApp sessions time to start; a warmed session may connect much faster.
+Set `/timeout:<milliseconds>` in Advanced flags to override the GUI default.
+You can still cancel a connection rather than wait for the deadline.
+
 **Server certificate (verify / don't verify).** By default the app **verifies
 the session host's certificate**, pinning it on first connect (FreeRDP's
 trust-on-first-use) and refusing the session if that certificate later changes —
@@ -259,18 +265,15 @@ blocking you. (Scripting override: `AVD_CERT=ignore` or `AVD_CERT=verify`.)
 
 **Open RemoteApp as (app window / full desktop).** A **RemoteApp** tile is a
 single published app (e.g. a line-of-business tool) rather than a full desktop.
-The bundled SDL client's RemoteApp/RAIL window integration is limited and the app
-window may never appear — the session connects, shows "Loading", and then looks
-stuck or drops. If that happens, right-click that tile → **Settings** → set
+The bundled SDL client implements RemoteApp/RAIL windows, although upstream marks
+that support experimental. A slow initial host login can time out before any
+app window appears; the longer connection timeout above addresses that wait.
+For persistent app-window problems, right-click that tile → **Settings** → set
 **Open RemoteApp as → Full desktop**. The app then connects to the host's
 **whole desktop** so you can launch the published app from inside it, the way a
 desktop tile works.
 
-*Why this route.* True single-window RemoteApp (RAIL) rendering needs a client
-that can draw remote app windows on their own; the bundled SDL FreeRDP marks its
-RAIL support experimental and, in practice, draws no window for these tiles, so
-the session just hangs. Rather than ship a heavier RAIL-capable client to
-everyone for one edge case, this option sidesteps RAIL entirely: it rewrites only
+*Why this route.* This optional fallback sidesteps RAIL entirely: it rewrites only
 that session's downloaded `.rdp` to request a full desktop instead of a published
 app, while keeping the RemoteApp's routing info (`RemoteApplicationProgram` and
 `loadbalanceinfo`, which Azure Virtual Desktop's endpoint resolver still requires)

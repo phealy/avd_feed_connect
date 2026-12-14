@@ -30,12 +30,15 @@ def drain():
 
 
 @pytest.fixture
-def app(tmp_path, monkeypatch):
+def app(tmp_path, monkeypatch, request):
     monkeypatch.setenv('AVD_DEMO', '1')
     monkeypatch.setattr(gui.config, 'CACHE', str(tmp_path / 'token-cache.json'))
     monkeypatch.setattr(gui.storage, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
     # Keep general UI assertions independent of the host's language.
-    gui.storage.save_settings({'_language': 'en'})
+    settings = {'_language': 'en'}
+    if hasattr(request, "param"):
+        settings.update(_teams_redir_vaapi=request.param, _teams_redir_hw_decode=False)
+    gui.storage.save_settings(settings)
     monkeypatch.setattr(gui.TokenStore, '_keyring_store', lambda *a: False)
     monkeypatch.setattr(gui.TokenStore, '_keyring_load', lambda *a: None)
     monkeypatch.setattr(gui.TokenStore, '_keyring_clear', lambda *a: None)
@@ -80,6 +83,91 @@ def labels(widget):
         result.extend(labels(child))
         child = child.get_next_sibling()
     return result
+
+
+@pytest.mark.parametrize("app, legacy", [(False, False), (True, True)], indirect=["app"])
+def test_teams_hardware_settings_are_independent_persisted_and_gated(app, legacy):
+    assert "_teams_redir_vaapi" not in gui.storage.load_settings()
+    def checks(widget):
+        found = {}
+        child = widget.get_first_child()
+        while child:
+            if isinstance(child, Gtk.CheckButton):
+                found[child.get_label()] = child
+            found.update(checks(child))
+            child = child.get_next_sibling()
+        return found
+
+    controls = checks(app._settings_pop.get_child())
+    optimize = controls["Optimize Teams calls"]
+    camera = controls["Experimental camera and video"]
+    encode = controls["Hardware video encoding"]
+    decode = controls["Hardware video decoding"]
+    assert encode.get_active() == legacy
+    assert not decode.get_active()
+    assert not encode.get_sensitive()
+    assert not decode.get_sensitive()
+    optimize.set_active(True)
+    camera.set_active(True)
+    assert encode.get_sensitive() == app._teams_plugin_available()
+    assert decode.get_sensitive() == app._teams_plugin_available()
+    encode.set_active(not legacy)
+    decode.set_active(True)
+    saved = gui.storage.load_settings()
+    assert bool(saved.get("_teams_redir_hw_encode")) is not legacy
+    assert saved["_teams_redir_hw_decode"] is True
+    camera.set_active(False)
+    assert not encode.get_sensitive()
+    assert not decode.get_sensitive()
+    encode.set_active(False)
+    assert not gui.storage.load_settings().get("_teams_redir_hw_encode")
+    assert gui.storage.load_settings()["_teams_redir_hw_decode"] is True
+
+
+@pytest.mark.parametrize('wayland', [True, False])
+def test_display_backend_setting_is_wayland_only_and_persisted(app, monkeypatch, wayland):
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: wayland)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdowns = [w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                 and w.get_model().get_string(0) == 'Wayland']
+    assert bool(dropdowns) == wayland
+    if wayland:
+        dropdowns[0].set_selected(1)
+    next(w for w in descendants(dialog)
+         if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
+    if wayland:
+        assert gui.storage.load_settings()['_default']['display_backend'] == 'x11'
+        app._open_settings(None)
+        dialog = next(w for w in Gtk.Window.list_toplevels()
+                      if w.get_title() == 'Default connection settings')
+        dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                        and w.get_model().get_string(0) == 'Wayland')
+        assert dropdown.get_selected() == 1
+        dialog.destroy()
+    else:
+        assert gui.storage.load_settings().get('_default', {}).get(
+            'display_backend', 'wayland') == 'wayland'
+
+
+def test_display_backend_defaults_to_wayland_and_survives_saving_on_x11(app, monkeypatch):
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: True)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                    and w.get_model().get_string(0) == 'Wayland')
+    assert dropdown.get_selected() == 0
+    dialog.destroy()
+    app._settings['_default'] = {'display_backend': 'x11'}
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: False)
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    next(w for w in descendants(dialog)
+         if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
+    assert gui.storage.load_settings()['_default']['display_backend'] == 'x11'
 
 
 def test_account_popover_contains_only_accounts_and_auth_actions(app):
@@ -1057,7 +1145,10 @@ def test_authentication_remembered_only_after_logon_and_account_scoped(app):
 
 
 @pytest.mark.parametrize('override', ['aad', 'nla'])
-def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkeypatch, override):
+@pytest.mark.parametrize('teams', [False, True])
+@pytest.mark.parametrize('backend', ['wayland', 'x11'])
+@pytest.mark.parametrize('timeout_override', [None, '/timeout:120000'])
+def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkeypatch, override, teams, backend, timeout_override):
     from pathlib import Path
     owner = add_saved(app, 'auth-test', 'test@example.test')
     app._select_account(owner.id)
@@ -1065,13 +1156,22 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
     path = tmp_path / 'desktop.rdp'; path.write_text('enablerdsaadauth:i:0\n')
     fake = tmp_path / 'client'
-    fake.write_text('#!/usr/bin/python3\nimport sys\nprint(" ".join(sys.argv[1:]), flush=True)\n')
+    fake.write_text('#!/usr/bin/python3\nimport os, sys\n'
+                    'print(" ".join(sys.argv[1:]), flush=True)\n'
+                    'print("backend=" + os.environ.get("SDL_VIDEODRIVER", ""), flush=True)\n'
+                    'print("wayland=" + os.environ.get("WAYLAND_DISPLAY", ""), flush=True)\n')
     fake.chmod(0o755)
     monkeypatch.setattr(gui.config, 'SDL', str(fake))
     monkeypatch.setattr(app, '_ensure_token', lambda session: True)
     monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
     monkeypatch.setenv('AVD_SEC', override)
-    owner.resource_settings[res['id']] = {'extra_args': '/sec:nla /gfx'}
+    monkeypatch.setenv('WAYLAND_DISPLAY', 'wayland-test')
+    monkeypatch.delenv('SDL_VIDEODRIVER', raising=False)
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: True)
+    app._settings['_teams_redir'] = teams
+    app._settings['_default'] = {'display_backend': backend}
+    owner.resource_settings[res['id']] = {
+        'extra_args': '/sec:nla /gfx' + (f' {timeout_override}' if timeout_override else '')}
     app._launch(child,res,False,owner)
     logs=list(Path(owner.client.output_dir).glob('session_*.log'))
     assert len(logs)==1
@@ -1079,6 +1179,32 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     assert f'[AVD auth] mode={override}; reason=AVD_SEC override' in text
     assert text.count('/sec:')==1
     assert f'/sec:{override}' in text
+    assert f'backend={backend}' in text
+    assert 'wayland=wayland-test' in text
+    assert ('/dvc:teams-redir' in text) == teams
+    assert ('+geometry' in text) == teams
+    assert [arg for arg in text.split() if arg.startswith('/timeout:')] == (
+        ['/timeout:300000'] + ([timeout_override] if timeout_override else []))
+
+
+def test_failed_connection_preserves_safe_error_without_native_popup(app, tmp_path):
+    import pty
+    from types import SimpleNamespace
+    owner = add_saved(app, 'failure', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res['id'], owner)
+    app._set_connecting(res['id'], res['title'], True, owner)
+    drain()
+    master, slave = pty.openpty()
+    os.write(slave, b'[ERROR] ERRCONNECT_TLS_CONNECT_FAILED private=not-for-ui\n')
+    os.close(slave)
+    app._watch_session(child, res, SimpleNamespace(poll=lambda: 1), master,
+                       str(tmp_path / 'failed.log'), owner)
+    drain()
+    assert app.status.get_text() == ('Could not connect to test@example.test: '
+                                    'ERRCONNECT_TLS_CONNECT_FAILED')
+    assert not app._connect_overlay.get_visible()
 
 
 def test_cancel_pending_connection_allows_retry_without_touching_connected_session(app):

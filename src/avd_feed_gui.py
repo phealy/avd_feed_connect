@@ -83,9 +83,11 @@ from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
 from avd_feed_connect.rdp.resources import local_resource  # noqa: E402
 from avd_feed_connect.rdp.attempt import ConnectionAttempt  # noqa: E402
 from avd_feed_connect.rdp.launcher import (  # noqa: E402
-    apply_client_hotkeys, build_display_args, drive_redirect_args,
+    apply_client_hotkeys, apply_display_backend_env, apply_teams_video_env,
+    build_display_args, drive_redirect_args,
     resolve_share_mode, session_log_path,
-    HOTKEY_MODIFIER_NAMES, HOTKEY_DEFAULTS, HOTKEY_ACTIONS, HOTKEY_KEYS)
+    HOTKEY_MODIFIER_NAMES, HOTKEY_DEFAULTS, HOTKEY_ACTIONS, HOTKEY_KEYS,
+    DEFAULT_CONNECTION_TIMEOUT_MS)
 from avd_feed_connect.rdp.resources import (  # noqa: E402
     rdp_is_remoteapp, set_rdp_desktop_mode)
 from avd_feed_connect.i18n import _ as tr, ngettext, configure, LANGUAGES  # noqa: E402
@@ -176,6 +178,11 @@ class AvdApp(Gtk.Application):
         self._scale = 1             # client display scale factor (1 or 2 = HiDPI)
         self._n_monitors = 1        # how many monitors the compositor reports
         self._settings = storage.load_settings()   # application-wide defaults and appearance
+        if "_teams_redir_vaapi" in self._settings:
+            legacy_hardware = bool(self._settings.pop("_teams_redir_vaapi"))
+            for key in ("_teams_redir_hw_encode", "_teams_redir_hw_decode"):
+                self._settings.setdefault(key, legacy_hardware)
+            storage.save_settings(self._settings)
         self.view_mode = "all" if self._settings.get("_account_view") == "all" else "account"
         configure(self._settings.get("_language", "system"))
         self._signin_dlg = None      # the open sign-in window, if any
@@ -650,6 +657,20 @@ class AvdApp(Gtk.Application):
         cam_cb.set_active(bool(self._settings.get("_teams_redir_camera")))
         cam_cb.set_margin_start(18)
         cam_cb.set_sensitive(teams_ok and bool(self._settings.get("_teams_redir")))
+        hardware_toggles = []
+        for key, label in (("_teams_redir_hw_encode", tr("Hardware video encoding")),
+                           ("_teams_redir_hw_decode", tr("Hardware video decoding"))):
+            cb = create(Gtk.CheckButton, label=label)
+            cb.set_active(bool(self._settings.get(key)))
+            cb.set_margin_start(36)
+            cb.set_sensitive(teams_ok and beta_cb.get_active() and cam_cb.get_active())
+            bind(cb, 'tooltip_text', tr(
+                "Use available Intel, AMD or NVIDIA H.264 acceleration in a separate "
+                "process, with software fallback if the codec fails. GPU-wide hangs "
+                "are not isolated. Off by default; applies to new connections."))
+            cb.connect("toggled",
+                       lambda btn, k=key: self._set_flag(k, btn.get_active()))
+            hardware_toggles.append(cb)
         if not teams_ok:
             for cb in (beta_cb, cam_cb):
                 bind(cb, 'tooltip_text',
@@ -658,10 +679,17 @@ class AvdApp(Gtk.Application):
         def _on_teams_beta(btn):
             self._set_flag("_teams_redir", btn.get_active())
             cam_cb.set_sensitive(teams_ok and btn.get_active())
+            for cb in hardware_toggles:
+                cb.set_sensitive(teams_ok and btn.get_active() and cam_cb.get_active())
+        def _on_teams_camera(btn):
+            self._set_flag("_teams_redir_camera", btn.get_active())
+            for cb in hardware_toggles:
+                cb.set_sensitive(teams_ok and beta_cb.get_active() and btn.get_active())
         beta_cb.connect("toggled", _on_teams_beta)
-        cam_cb.connect("toggled",
-                       lambda btn: self._set_flag("_teams_redir_camera", btn.get_active()))
+        cam_cb.connect("toggled", _on_teams_camera)
         pbox.append(beta_cb); pbox.append(cam_cb)
+        for cb in hardware_toggles:
+            pbox.append(cb)
         teams_note = create(Gtk.Label, xalign=0, wrap=True, label=tr(
             "Optimized calls carry audio only unless camera and video is on, "
             "because Teams then takes its camera from here. Other apps keep "
@@ -2129,13 +2157,9 @@ class AvdApp(Gtk.Application):
         child._security_decision = security
         nla = security.mode == "nla"
         env = dict(os.environ)
-        # sdl-freerdp (SDL3) and FreeRDP's own AAD webview are unstable on native
-        # Wayland (#2: "Error 71 dispatching to Wayland display"). Force X11 /
-        # XWayland for the child, which is stable — and drop WAYLAND_DISPLAY so
-        # nothing in the subprocess re-selects Wayland.
-        env["GDK_BACKEND"] = "x11"
-        env["SDL_VIDEODRIVER"] = "x11"
-        env.pop("WAYLAND_DISPLAY", None)
+        apply_display_backend_env(
+            env, display.session_is_wayland(),
+            self._settings.get("_default", {}).get("display_backend", "wayland"))
         # FreeRDP no longer has its own webview (we resolve AAD in-process), but
         # keep this set for the child in case any bundled component initializes
         # WebKitGTK — the DMABUF/GBM path blanks on some GPUs. Harmless otherwise.
@@ -2159,15 +2183,10 @@ class AvdApp(Gtk.Application):
         if teams_redir:
             # Never write transcripts: they hold TURN creds / ICE passwords.
             env["TEAMS_REDIR_TRANSCRIPTS"] = "off"
-            if self._settings.get("_teams_redir_camera"):
-                # Experimental video: hold a closed video window a little longer
-                # to smooth Teams' frequent open/close churn. VAAPI stays off
-                # (the Intel HW encoder crashes the client).
-                env.setdefault("TEAMS_REDIR_VIDEO_KEEP_MS", "8000")
-            else:
-                # Audio-optimized only (stable): no camera encode, no separate
-                # video windows, no renegotiation churn, far lower power draw.
-                env["TEAMS_REDIR_VIDEO"] = "off"
+            apply_teams_video_env(
+                env, bool(self._settings.get("_teams_redir_camera")),
+                bool(self._settings.get("_teams_redir_hw_encode")),
+                bool(self._settings.get("_teams_redir_hw_decode")))
         safe = _re.sub(r"[^A-Za-z0-9]+", "_", res["title"])[:40]
         logpath = session_log_path(
             session.client.output_dir,
@@ -2183,7 +2202,8 @@ class AvdApp(Gtk.Application):
             # own machine, and never printed to our logs.
             gw = gw + ",bearer:" + session.token
         argv = [config.SDL, path, f"/gateway:{gw}",
-                "/sec:nla" if nla else "/sec:aad"]
+                "/sec:nla" if nla else "/sec:aad",
+                f"/timeout:{DEFAULT_CONNECTION_TIMEOUT_MS}"]
         # Sovereign clouds point FreeRDP's connection-time AAD at their own Entra
         # via /azure; scheme_conn additionally swaps the redirect to ms-appx-web
         # so the prompt auto-captures (commercial default stays empty — the
@@ -2193,8 +2213,7 @@ class AvdApp(Gtk.Application):
             argv.append(f"/azure:{az}")
         if session.client.upn:
             argv.append(f"/u:{session.client.upn}")
-        # RemoteApp (RAIL) tiles: the bundled SDL client can't render RAIL windows,
-        # so a RemoteApp can optionally be opened as the host's full DESKTOP instead
+        # RemoteApp (RAIL) tiles can optionally open the host's full DESKTOP instead
         # (per-resource "Open as full desktop" setting, or AVD_REMOTEAPP=desktop).
         # Keep RemoteApplicationProgram/loadBalanceInfo — AVD's ARM resolver needs
         # them — and only flip remoteapplicationmode off, then connect as a normal
@@ -2236,7 +2255,7 @@ class AvdApp(Gtk.Application):
                  # session (which would otherwise force a reconnect + token re-mint)
                  "/prevent-session-lock:120"]
         if teams_redir:
-            argv.append("/dvc:teams-redir")
+            argv += ["/dvc:teams-redir", "+geometry"]
         mm = os.environ.get("AVD_MULTIMON", "").strip().lower()
         forced_multimon = mm in ("1", "on", "true", "yes")
         # Read the live display layout now, at connect time — not the monitor count
@@ -2986,6 +3005,7 @@ class AvdApp(Gtk.Application):
         # Language is an app-wide preference, shown only in the Default settings
         # dialog (res is None). It applies immediately and is persisted on change
         # rather than waiting for Save, matching how it behaved in the menu.
+        backend_dd = None
         if res is None:
             language_keys = [key for key, label in LANGUAGES]
             language_dd = create(Gtk.DropDown, model=strings([tr(label) for key, label in LANGUAGES]))
@@ -3035,6 +3055,12 @@ class AvdApp(Gtk.Application):
                                "to it — you'll sign in again there.").format(
                     cloud=tr(storage.CLOUD_LABELS[dropdown.get_selected()])), timeout=14)
             cloud_dd.connect("notify::selected", change_cloud)
+
+            if display.session_is_wayland():
+                backend_dd = create(Gtk.DropDown,
+                    model=strings([tr("Wayland"), tr("XWayland")]))
+                backend_dd.set_selected(1 if cur.get("display_backend") == "x11" else 0)
+                box.append(self._form_row(tr("Display backend"), backend_dd))
 
         scale_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.SCALE_LABELS]))
         sv = cur.get("scale", "auto")
@@ -3334,12 +3360,16 @@ class AvdApp(Gtk.Application):
                     entry["user_agent"] = storage.UA_PRESETS[ua_sel]
             if remoteapp_dd is not None:   # RemoteApp resources only
                 entry["remoteapp"] = storage.REMOTEAPP_VALUES[remoteapp_dd.get_selected()]
+            if res is None:
+                entry["display_backend"] = (("wayland", "x11")[backend_dd.get_selected()]
+                    if backend_dd is not None else cur.get("display_backend", "wayland"))
             # drop an all-default entry so the file stays tidy
             if entry["scale"] == "auto" and entry["multimon"] == "auto" \
                     and entry["cert"] == "auto" and entry["sec"] == "auto" and entry["hotkeys"] == "auto" \
                     and entry["new_workspace"] == ("auto" if res else "off") \
                     and entry.get("user_agent", "auto") == "auto" \
                     and entry.get("remoteapp", "auto") == "auto" \
+                    and entry.get("display_backend", "wayland") == "wayland" \
                     and entry["share"] == ("auto" if res else "off") \
                     and not entry["share_path"] \
                     and not entry["extra_args"]:

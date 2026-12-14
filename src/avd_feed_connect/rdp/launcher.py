@@ -18,11 +18,33 @@ from .security import resolve_security
 from .resources import (set_rdp_dynamic_resolution, set_rdp_multimon,
                         set_rdp_drivestoredirect)
 
+DEFAULT_CONNECTION_TIMEOUT_MS = 300000
+
 
 def session_log_path(output_dir, prefix):
     """Name one connection log without reusing earlier sessions' paths."""
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     return os.path.join(output_dir, f"{prefix}_{stamp}_{uuid.uuid4().hex}.log")
+
+
+def apply_teams_video_env(env, camera, hardware_encode, hardware_decode):
+    """Keep hardware video opt-in, and unavailable in audio-only mode."""
+    env["TEAMS_REDIR_HW_ENCODE"] = "1" if camera and hardware_encode else "0"
+    env["TEAMS_REDIR_HW_DECODE"] = "1" if camera and hardware_decode else "0"
+    # Older add-ins lack process isolation; never enable their in-process path.
+    env["TEAMS_REDIR_VAAPI"] = "0"
+    env["TEAMS_REDIR_HW_VIDEO"] = "0"
+    if camera:
+        env.setdefault("TEAMS_REDIR_VIDEO_KEEP_MS", "8000")
+    else:
+        env["TEAMS_REDIR_VIDEO"] = "off"
+
+
+def apply_display_backend_env(env, wayland, backend="wayland"):
+    """Select the RDP child's display backend without changing the launcher."""
+    backend = "x11" if not wayland or backend == "x11" else "wayland"
+    env["GDK_BACKEND"] = backend
+    env["SDL_VIDEODRIVER"] = backend
 
 
 def build_display_args(path, extra, want_multimon):
@@ -187,7 +209,8 @@ def drive_redirect_args(rdp_path, mode, share_path="", extra=""):
 def build_argv(sdl, path, upn):
     """Assemble the sdl-freerdp command line for a full-screen CLI connection."""
     decision = resolve_security(path)
-    argv = [sdl, path, f"/gateway:{config.gateway_arg()}", f"/sec:{decision.mode}"]
+    argv = [sdl, path, f"/gateway:{config.gateway_arg()}", f"/sec:{decision.mode}",
+            f"/timeout:{DEFAULT_CONNECTION_TIMEOUT_MS}"]
     if decision.mode == "nla":
         argv.append("/d:")
     if config.azure_arg():  # sovereign cloud: point AAD at its Entra via /azure
