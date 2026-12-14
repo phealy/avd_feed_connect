@@ -137,5 +137,5 @@ def test_spanish_tray_focus_session_differs_from_show_application():
     focus = menu[1]['children'][0]
     show = next(item for item in menu if item.get('action') == ('show',))
     assert focus['action'] == ('focus', 'desk')
-    assert focus['label'] == 'Enfocar ventana'
+    assert focus['label'] == 'Activar'
     assert show['label'] == 'Mostrar ventana'

@@ -98,10 +98,18 @@ whole class of blank/second-window bugs the bundled FreeRDP webview could hit.
 
 ## Tray icon
 
+**Active connections** lists only connected, running apps and desktops across
+accounts, with **Activate** and **Disconnect** actions. Apps and desktops also
+offer **Add app launcher…**; RemoteApps require running-window selection.
+
+Right-click a resource tile for the same connection actions plus **Settings**.
+**Add app launcher…** is available here instead of inside Settings; open a
+RemoteApp first so you can select its running window. Desktops need not be open.
+
 The app puts an icon in the system tray. Right-click it for every resource,
 grouped by workspace (`●` = connected), each with a submenu:
 **Connect**, **Connect (windowed)** (a resizable window instead of full
-screen), or — for a running session — **Focus window** and **Disconnect**.
+screen), or — for a running session — **Activate** and **Disconnect**.
 Left-click shows the main window. **Quit** from the tray menu exits.
 
 When you connect from the tray with the app hidden, there's a short quiet gap:

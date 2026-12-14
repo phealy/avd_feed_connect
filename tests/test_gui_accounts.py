@@ -497,6 +497,99 @@ def test_tray_connects_unselected_saved_account_without_switching(app, monkeypat
     assert app.current is a
 
 
+@pytest.mark.parametrize('action', ['focus', 'disconnect', 'settings'])
+def test_active_tray_actions_keep_owner_and_ignore_stale_accounts(app, monkeypatch, action):
+    from types import SimpleNamespace
+    a, b = add_saved(app, 'active-a', 'one@example.test'), add_saved(app, 'active-b', 'two@example.test')
+    app._select_account(b.id)
+    child = app._child_for('same', b)
+    child._res['type'] = 'RemoteApp'
+    child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+    app._select_account(a.id)
+    other = app._child_for('same', a)
+    other._proc = SimpleNamespace(pid=654321, poll=lambda: None)
+    calls = []
+    monkeypatch.setattr(gui.x11focus, 'focus_pid', lambda pid: calls.append(('focus', pid)) or True)
+    monkeypatch.setattr(gui.os, 'killpg', lambda pid, sig: calls.append(('disconnect', pid)))
+    monkeypatch.setattr(app, '_open_settings',
+                        lambda resource, owner: calls.append(('settings', owner.id, resource['id'])))
+    app._on_tray_action((action, b.id, 'same'))
+    assert calls == ([(action, b.id, 'same')] if action == 'settings'
+                     else [(action, 123456)])
+    app._on_tray_action((action, 'missing-account', 'same'))
+    child._proc.poll = lambda: 0
+    app._on_tray_action((action, b.id, 'same'))
+    assert len(calls) == (2 if action == 'settings' else 1)
+    assert app.current is a
+
+
+@pytest.mark.parametrize('running', [False, True])
+def test_tile_context_menu_matches_tray_and_keeps_settings_separate(app, monkeypatch, running):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'context', 'one@example.test')
+    owner.resources[0]['type'] = 'RemoteApp'
+    app._select_account(owner.id)
+    child = app._child_for('same', owner)
+    if running:
+        child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+        app._set_tile_state('same', 'state-connected', owner)
+    app.win.present()
+    drain()
+    calls = []
+    monkeypatch.setattr(app, '_on_tray_action', calls.append)
+    controllers = child.observe_controllers()
+    gesture = next(controllers.get_item(index) for index in range(controllers.get_n_items())
+                   if isinstance(controllers.get_item(index), Gtk.GestureClick)
+                   and controllers.get_item(index).get_button() == 3)
+    gesture.emit('pressed', 1, 10.0, 10.0)
+    drain()
+    pop = child._context_menu
+    buttons = [widget for widget in descendants(pop) if isinstance(widget, Gtk.Button)]
+    assert [button.get_label() for button in buttons] == (
+        ['Activate', 'Disconnect', 'Settings'] if running else
+        ['Connect', 'Connect (windowed)', 'Settings'])
+    buttons[-1].emit('clicked')
+    drain()
+    assert calls == [('settings', owner.id, 'same')]
+    assert child._context_menu is None
+    app._open_settings(child._res, owner)
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_transient_for() is app.win and window.get_modal())
+    try:
+        assert 'Add app launcher…' not in labels(dialog.get_child())
+    finally:
+        dialog.destroy()
+
+
+def test_tray_refresh_exports_live_sessions_even_when_account_is_not_selected(app):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'active-owner', 'one@example.test')
+    owner.resources.append({'id': 'app', 'title': 'App', 'type': 'RemoteApp'})
+    other = add_saved(app, 'other-owner', 'two@example.test')
+    app._select_account(owner.id)
+    for rid in ('same', 'app'):
+        child = app._child_for(rid, owner)
+        child._proc = SimpleNamespace(pid=123456, poll=lambda: None)
+        app._set_tile_state(rid, 'state-connected', owner)
+    app._select_account(other.id)
+    menus = []
+    app._tray = SimpleNamespace(set_menu=menus.append, set_tooltip=lambda text: None)
+    try:
+        drain()
+        app._tray_refresh()
+        menu = menus[-1]
+        assert len(menu[0]['children']) == 2
+        assert [node['children'][0]['action'] for node in menu[0]['children']] == [
+            ('focus', owner.id, 'same'), ('focus', owner.id, 'app')]
+        assert sum(node.get('action') == ('quit',) for node in menu) == 1
+        owner.tiles['same']._proc.poll = lambda: 0
+        app._tray_refresh()
+        assert len(menus[-1][0]['children']) == 1
+        assert app.current is other
+    finally:
+        app._tray = None
+
+
 def test_settings_popover_keeps_general_options_separate(app):
     options = labels(app._settings_pop.get_child())
     assert 'Default settings…' in options

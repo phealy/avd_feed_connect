@@ -1994,13 +1994,54 @@ class AvdApp(Gtk.Application):
         child._proc = None
         child._launching = False
         bind(child, 'tooltip_text',
-            tr("{resource} — {workspace}\nDouble-click to connect · right-click for this workspace's settings").format(
+            tr("{resource} — {workspace}\nDouble-click to connect · right-click for actions and settings").format(
                 resource=res["title"], workspace=tray_menu.workspace_name(res)))
         rclick = Gtk.GestureClick()
         rclick.set_button(3)
-        rclick.connect("pressed", lambda g, n, x, y, r=res: self._open_settings(r, session))
+        rclick.connect("pressed", lambda g, n, x, y: self._show_resource_menu(child, x, y))
         child.add_controller(rclick)
         return child
+
+    def _show_resource_menu(self, child, x, y):
+        session = child._account
+        if self.accounts.get(session.id) is not session:
+            return
+        previous = getattr(child, "_context_menu", None)
+        if previous:
+            previous.popdown()
+        running = bool(child._proc and child._proc.poll() is None)
+        state = self._sessions.get((session.id, child._res["id"])) or (
+            "connecting" if child._launching else "idle")
+        pop = Gtk.Popover()
+        pop.set_parent(child)
+        rect = Gdk.Rectangle()
+        rect.x, rect.y, rect.width, rect.height = int(x), int(y), 1, 1
+        pop.set_pointing_to(rect)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for entry in tray_menu.resource_actions(
+                child._res, {"running": running, "state": state},
+                account_id=session.id, removed=session.removed, include_settings=True):
+            if entry.get("type") == "separator":
+                box.append(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL))
+                continue
+            button = create(Gtk.Button, label=entry["label"])
+            button.add_css_class("flat")
+            button.set_sensitive(entry["enabled"])
+
+            def activate(_button, action=entry["action"]):
+                pop.popdown()
+                self._on_tray_action(action)
+            button.connect("clicked", activate)
+            box.append(button)
+
+        def closed(widget):
+            widget.unparent()
+            if getattr(child, "_context_menu", None) is widget:
+                child._context_menu = None
+        pop.connect("closed", closed)
+        pop.set_child(box)
+        child._context_menu = pop
+        pop.popup()
 
     def _child_for(self, res_id, session=None):
         session = session or self.current
@@ -3132,7 +3173,15 @@ class AvdApp(Gtk.Application):
                     session.tiles[rid] = ch
             if ch:
                 self._on_tile_activated(self.grid, ch, windowed=kind == "connect-windowed")
+        elif kind == "settings":
+            if session is None or session.removed:
+                return
+            ch = self._child_for(rid, session)
+            if ch:
+                self._open_settings(ch._res, session)
         elif kind in ("focus", "disconnect"):
+            if session is None:
+                return
             ch = self._child_for(rid, session)
             proc = ch._proc if ch else None
             if not proc or proc.poll() is not None:
@@ -3140,13 +3189,13 @@ class AvdApp(Gtk.Application):
             title = ch._res["title"]
             if kind == "focus":
                 if not x11focus.focus_pid(proc.pid):
-                    self._set_status(tr("Couldn't bring {resource} to the front").format(resource=title))
+                    self._set_status(tr("Couldn't bring {resource} to the front").format(resource=title), session)
             else:
                 try:
                     os.killpg(proc.pid, signal.SIGTERM)   # own session (start_new_session)
                 except (ProcessLookupError, PermissionError):
                     pass
-                self._set_status(tr("Disconnecting {resource}…").format(resource=title))
+                self._set_status(tr("Disconnecting {resource}…").format(resource=title), session)
 
     # ---- per-resource settings -------------------------------------------
     def _eff(self, key, res, session=None):
