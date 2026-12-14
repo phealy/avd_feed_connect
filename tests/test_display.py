@@ -153,6 +153,20 @@ def test_monitor_diagram_preserves_relative_geometry_and_scaled_dimensions():
     ])
 
 
+def test_required_single_monitor_never_defaults_or_substitutes_a_stale_selection():
+    monitors = [
+        Monitor(5, "left", False, -1920, 0, 1920, 1080),
+        Monitor(6, "primary", True, 0, 0, 1920, 1080),
+    ]
+    layout = display.monitor_layout_key(monitors)
+    keys = [display.monitor_key(monitor) for monitor in monitors]
+    for saved in ({}, {layout: []}, {layout: None}, {layout: ["stale"]}, {layout: keys}):
+        assert display.selected_monitor_ids(monitors, saved, require_single=True) == []
+    assert display.selected_monitor_ids(
+        monitors, {layout: [keys[0]]}, require_single=True) == [5]
+    assert display.selected_monitor_ids([], {}, require_single=True) == []
+
+
 def test_selected_monitors_must_form_an_edge_connected_group():
     left = Monitor(1, "left", False, 0, 0, 1920, 1080)
     middle = Monitor(2, "middle", True, 1920, 0, 1920, 1080)

@@ -131,14 +131,15 @@ def set_rdp_desktop_mode(path):
         pass
 
 
-def set_rdp_multimon(path, enabled):
+def set_rdp_multimon(path, enabled, monitor_ids=None):
     """Force the .rdp's ``use multimon`` property to match the chosen setting.
 
     AVD feed .rdp files ship ``use multimon:i:1`` and that connection-file
     property overrides sdl-freerdp's ``-multimon`` / ``/multimon`` CLI flag, so
     the in-app Single/All-monitors choice is only honored by rewriting the file
     itself (the CLI flag alone is ignored). Rewrites in place; safe to no-op on
-    any I/O error.
+    any I/O error. An explicit monitor list also replaces the feed's selection
+    and removes its spanning override; an empty list selects all monitors.
     """
     val = "1" if enabled else "0"
     try:
@@ -149,10 +150,15 @@ def set_rdp_multimon(path, enabled):
             if ln.lower().startswith("use multimon:i:"):
                 out.append(f"use multimon:i:{val}")
                 found = True
+            elif (monitor_ids is not None
+                  and ln.partition(":")[0].strip().lower() in ("selectedmonitors", "span monitors")):
+                continue
             else:
                 out.append(ln)
         if not found:
             out.append(f"use multimon:i:{val}")
+        if monitor_ids:
+            out.append("selectedmonitors:s:" + ",".join(str(value) for value in monitor_ids))
         with open(path, "w") as f:
             f.write("\n".join(out) + "\n")
     except OSError:

@@ -170,6 +170,32 @@ def test_dynamic_resolution_drops_selected_monitor_constraints(tmp_path):
             "-multimon", "/dynamic-resolution"]
 
 
+def test_remoteapp_backend_policy_overrides_flags_and_feed_monitor_selection(tmp_path):
+    for backend, expected in (
+        ("wayland", ["/f", "/multimon", "/gfx"]),
+        ("x11", ["/f", "-multimon", "/monitors:19", "/gfx"]),
+    ):
+        path = _rdp(tmp_path, "use multimon:i:1\nselectedmonitors:s:0,1\nspan monitors:i:1\n")
+        args = build_display_args(
+            path, "/monitors:0,1 /multimon -multimon /dynamic-resolution /span /gfx",
+            False, [19], remoteapp_backend=backend)
+        assert args == expected
+        lines = open(path).read().splitlines()
+        assert f"use multimon:i:{int(backend == 'wayland')}" in lines
+        assert "selectedmonitors:s:0,1" not in lines
+        assert "span monitors:i:1" not in lines
+        assert ("selectedmonitors:s:19" in lines) == (backend == "x11")
+
+
+def test_xwayland_remoteapp_requires_exactly_one_monitor(tmp_path):
+    import pytest
+
+    path = _rdp(tmp_path, "use multimon:i:1\n")
+    for ids in (None, [], [1, 2]):
+        with pytest.raises(ValueError, match="exactly one monitor"):
+            build_display_args(path, "", True, ids, remoteapp_backend="x11")
+
+
 def test_dynamic_flag_must_be_an_enabled_option(tmp_path):
     for extra in ("-dynamic-resolution", "/dynamic-resolution -dynamic-resolution",
                   "/drive:dynamic-resolution,/tmp"):

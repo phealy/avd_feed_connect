@@ -138,18 +138,26 @@ def monitor_layout_key(monitors):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def selected_monitor_ids(monitors, saved_layouts):
+def selected_monitor_ids(monitors, saved_layouts, *, require_single=False):
     """Resolve saved stable identities to current SDL IDs.
 
     A previously unseen layout defaults to every display. A corrupt/empty saved
     selection, or one whose identities no longer match, safely falls back to the
     primary display (then the first display) instead of applying stale IDs.
+    require_single disables both fallbacks and requires one explicit saved match.
     """
     monitors = list(monitors or ())
     if not monitors:
         return []
     layout = monitor_layout_key(monitors)
-    if layout not in (saved_layouts or {}):
+    if require_single:
+        keys = (saved_layouts or {}).get(layout)
+        if not isinstance(keys, list) or len(keys) != 1:
+            return []
+        selected = [monitor for monitor in monitors if monitor_key(monitor) in keys]
+        if len(selected) != 1:
+            return []
+    elif layout not in (saved_layouts or {}):
         selected = list(monitors)
     else:
         keys = set((saved_layouts or {}).get(layout) or ())

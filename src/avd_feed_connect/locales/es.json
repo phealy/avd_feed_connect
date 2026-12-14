@@ -1,4 +1,6 @@
 {
+  "Select exactly one monitor for RemoteApp with XWayland.": "Selecciona exactamente un monitor para RemoteApp con XWayland.",
+  "RemoteApp uses all monitors with Wayland and exactly one monitor with XWayland to avoid scaling and rendering issues.": "RemoteApp usa todos los monitores con Wayland y exactamente un monitor con XWayland para evitar problemas de escala y renderizado.",
   "Edit account name": "Editar nombre de la cuenta",
   "Leave empty to use the email domain.": "Dejar vacío para usar el dominio del correo.",
   "Cancel": "Cancelar",

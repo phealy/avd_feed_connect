@@ -36,7 +36,8 @@ def remoteapp_request(path, mode, options=()):
         properties.get(name, '') for name in (
             'loadbalanceinfo', 'gatewayhostname', 'username', 'domain',
             'server port', 'pcb', 'preconnectionblob', 'preconnectionid',
-            'gatewayusername', 'gatewaydomain', 'aadtenantid')]
+            'gatewayusername', 'gatewaydomain', 'aadtenantid',
+            'use multimon', 'selectedmonitors')]
     overrides = []
     for option in options:
         name = option.partition(':')[0].lower()

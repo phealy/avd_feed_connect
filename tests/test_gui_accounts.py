@@ -620,6 +620,129 @@ def test_selected_monitors_rejects_noncontiguous_subset(app, monkeypatch):
     dialog.destroy()
 
 
+@pytest.mark.parametrize('backend,count', [('wayland', 2), ('x11', 2), ('x11', 0)])
+def test_remoteapp_monitor_controls_follow_backend(app, monkeypatch, backend, count):
+    from avd_feed_connect.display import Monitor, monitor_key, monitor_layout_key
+
+    owner = add_saved(app, 'remoteapp-monitors', 'test@example.test')
+    res = owner.resources[0]
+    res['type'] = 'RemoteApp'
+    monitors = [
+        Monitor(3, 'Left', True, 0, 0, 1920, 1080),
+        Monitor(8, 'Right', False, 1920, 0, 1920, 1080),
+    ][:count]
+    owner.resource_settings[res['id']] = {
+        'multimon': 'selected',
+        'monitor_layouts': {
+            monitor_layout_key(monitors): [monitor_key(monitor) for monitor in monitors]},
+    }
+    app._settings['_default'] = {'display_backend': backend, 'multimon': 'off'}
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: True)
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    app._open_settings(res, owner)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Settings — ' + res['title'])
+    try:
+        dropdown = next(w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+                        and any(w.get_model().get_string(i) == 'Selected monitors'
+                                for i in range(w.get_model().get_n_items())))
+        assert not dropdown.get_parent().get_visible()
+        buttons = [w for w in descendants(dialog) if isinstance(w, Gtk.ToggleButton)
+                   and w.get_tooltip_text() and w.get_tooltip_text().startswith('Monitor ')]
+        save = next(w for w in descendants(dialog)
+                    if isinstance(w, Gtk.Button) and w.get_label() == 'Save')
+        diagram = next(w for w in descendants(dialog) if isinstance(w, Gtk.Fixed))
+        assert diagram.get_parent().get_visible() == (backend == 'x11')
+        if backend == 'wayland':
+            assert save.get_sensitive()
+            save.emit('clicked')
+            assert owner.resource_settings.get(res['id'], {}).get('multimon', 'auto') == 'auto'
+            assert 'monitor_layouts' not in owner.resource_settings.get(res['id'], {})
+        else:
+            assert not save.get_sensitive()
+            if not monitors:
+                return
+            assert not any(button.get_active() for button in buttons)
+            buttons[0].set_active(True)
+            assert save.get_sensitive()
+            buttons[1].set_active(True)
+            assert not buttons[0].get_active()
+            assert buttons[1].get_active()
+            buttons[1].set_active(False)
+            assert not save.get_sensitive()
+            buttons[1].set_active(True)
+            save.emit('clicked')
+            saved = owner.resource_settings[res['id']]
+            assert saved['multimon'] == 'selected'
+            assert saved['monitor_layouts'][monitor_layout_key(monitors)] == [monitor_key(monitors[1])]
+        assert app._settings['_default']['multimon'] == 'off'
+    finally:
+        dialog.destroy()
+
+
+@pytest.mark.parametrize('backend,selection', [
+    ('wayland', []), ('x11', [1]), ('x11', []), ('x11', [0, 1]),
+])
+def test_remoteapp_launch_enforces_backend_monitor_policy(
+        app, tmp_path, monkeypatch, backend, selection):
+    from pathlib import Path
+    from avd_feed_connect.display import Monitor, monitor_key, monitor_layout_key
+
+    owner = add_saved(app, 'remoteapp-monitor-launch', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    res['type'] = 'RemoteApp'
+    child = app._child_for(res['id'], owner)
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    path = tmp_path / 'remoteapp.rdp'
+    path.write_text('enablerdsaadauth:i:0\nremoteapplicationmode:i:1\n'
+                    'use multimon:i:1\nselectedmonitors:s:0,1\n')
+    fake = tmp_path / 'client'
+    fake.write_text('#!/usr/bin/python3\nimport sys\nprint(" ".join(sys.argv[1:]), flush=True)\n')
+    fake.chmod(0o755)
+    monitors = [
+        Monitor(31, 'Left', True, 0, 0, 1920, 1080),
+        Monitor(77, 'Right', False, 1920, 0, 1920, 1080),
+    ]
+    app._settings['_default'] = {
+        'display_backend': backend, 'multimon': 'off',
+        'extra_args': '/monitors:0,1 /multimon /dynamic-resolution',
+    }
+    owner.resource_settings[res['id']] = {
+        'multimon': 'selected',
+        'monitor_layouts': {monitor_layout_key(monitors): [
+            monitor_key(monitors[index]) for index in selection]},
+    }
+    monkeypatch.setenv('AVD_MULTIMON', '0' if backend == 'wayland' else '1')
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_freerdp_monitors', lambda backend=None: monitors)
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp', lambda *args: str(path))
+    monkeypatch.setattr(gui.display, 'session_is_wayland', lambda: True)
+    monkeypatch.setattr(gui.display, 'monitor_layout', lambda: None)
+    monkeypatch.setattr(gui.display, 'multimon_will_wedge_now', lambda: True)
+    monkeypatch.setattr(gui, 'remoteapp_request', lambda *args: None)
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    errors = []
+    monkeypatch.setattr(app, '_error', errors.append)
+    app._launch(child, res, False, owner)
+    logs = list(Path(owner.client.output_dir).glob('session_*.log'))
+    if backend == 'x11' and len(selection) != 1:
+        assert not logs
+        assert len(errors) == 1 and 'Select exactly one monitor' in str(errors[0])
+        assert child._launching is False
+    else:
+        assert not errors
+        log = logs[0].read_text().split()
+        assert ('/multimon' in log) == (backend == 'wayland')
+        assert ('-multimon' in log) == (backend == 'x11')
+        assert ('/monitors:77' in log) == (backend == 'x11')
+        assert '/monitors:0,1' not in log and '/dynamic-resolution' not in log
+        lines = path.read_text().splitlines()
+        assert f"use multimon:i:{int(backend == 'wayland')}" in lines
+        assert 'selectedmonitors:s:0,1' not in lines
+
+
 def test_gui_launch_uses_selected_sdl_monitor_ids(app, tmp_path, monkeypatch):
     from pathlib import Path
     from avd_feed_connect.display import (

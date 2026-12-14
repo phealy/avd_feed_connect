@@ -115,7 +115,7 @@ from avd_feed_connect.auth.tokens import TokenStore  # noqa: E402
 from avd_feed_connect.gui.session import AccountSession  # noqa: E402
 
 APP_NAME = "AVD Feed + Connect Linux"
-APP_VERSION = "0.14.5-phealy.21"
+APP_VERSION = "0.14.5-phealy.22"
 # LOCAL_PROFILE_ID (the synthetic account for user-opened .rdp files, issue #17)
 # is imported from avd_feed_connect.accounts, its single source of truth.
 
@@ -2524,6 +2524,9 @@ class AvdApp(Gtk.Application):
                  "/prevent-session-lock:120"]
         if teams_redir:
             argv += ["/dvc:teams-redir", "+geometry"]
+        remoteapp_backend = (env.get("SDL_VIDEODRIVER")
+                             if rdp_is_remoteapp(path) and display.session_is_wayland()
+                             else None)
         mm = os.environ.get("AVD_MULTIMON", "").strip().lower()
         forced_multimon = mm in ("1", "on", "true", "yes")
         # Read the live display layout now, at connect time — not the monitor count
@@ -2531,12 +2534,20 @@ class AvdApp(Gtk.Application):
         # rearranged while the app runs. display.monitor_layout() uses its own X
         # connection, so it is safe from this worker thread (GDK/_detect_displays are
         # not). Falls back to the cached count only when the layout can't be read.
-        layout = display.monitor_layout()
+        layout = display.monitor_layout() if remoteapp_backend is None else None
         n_monitors = len(layout) if layout else self._n_monitors
         setting = None
         monitor_ids = None
         selected_sdl_monitors = []
-        if forced_multimon:
+        if remoteapp_backend == "wayland":
+            want_multimon = True
+            monitor_ids = []
+        elif remoteapp_backend == "x11":
+            monitors = self._freerdp_monitors("x11")
+            monitor_ids = display.selected_monitor_ids(
+                monitors, self._monitor_layouts(res, session), require_single=True)
+            want_multimon = False
+        elif forced_multimon:
             want_multimon = True
         elif mm in ("0", "off", "false", "no"):
             want_multimon = False
@@ -2570,7 +2581,7 @@ class AvdApp(Gtk.Application):
         # (it can't be anchored without a negative origin the AVD host stalls on) —
         # that rare case falls back to the primary rather than hang (display.py), for
         # the "On" setting too; AVD_MULTIMON=1 forces past even that (testers).
-        if want_multimon:
+        if want_multimon and remoteapp_backend is None:
             if (display.session_is_wayland()
                     and env.get("SDL_VIDEODRIVER") == "x11"
                     and not multimon_opted_in):
@@ -2592,7 +2603,12 @@ class AvdApp(Gtk.Application):
                                "layout; line up your displays' top edges in your system's "
                                "Display settings to use all monitors."), timeout=14)
         try:
-            argv += build_display_args(path, extra, want_multimon, monitor_ids)
+            if remoteapp_backend == "x11" and len(monitor_ids) != 1:
+                raise ValueError(str(tr(
+                    "Select exactly one monitor for RemoteApp with XWayland.")))
+            argv += build_display_args(
+                path, extra, want_multimon, monitor_ids,
+                remoteapp_backend=remoteapp_backend)
         except (OSError, ValueError) as error:
             if not attempt.active():
                 return
@@ -3636,17 +3652,25 @@ class AvdApp(Gtk.Application):
         mm_dd = create(Gtk.DropDown, model=strings([tr(label) for label in storage.MULTIMON_LABELS]))
         mv = cur.get("multimon", "auto")
         mm_dd.set_selected(storage.MULTIMON_VALUES.index(mv) if mv in storage.MULTIMON_VALUES else 0)
-        box.append(self._form_row(tr("Monitors"), mm_dd))
+        monitor_row = self._form_row(tr("Monitors"), mm_dd)
+        box.append(monitor_row)
 
         monitor_backend = cur.get(
             "display_backend",
             self._settings.get("_default", {}).get("display_backend", "wayland"))
+        remoteapp_backend = (monitor_backend if res and res.get("type") == "RemoteApp"
+                             and display.session_is_wayland() else None)
+        monitor_row.set_visible(remoteapp_backend is None)
         current_monitors = self._freerdp_monitors(monitor_backend)
         current_layout = display.monitor_layout_key(current_monitors)
         saved_layouts = cur.get("monitor_layouts", {})
         if not isinstance(saved_layouts, dict):
             saved_layouts = {}
         active_ids = set(display.selected_monitor_ids(current_monitors, saved_layouts))
+        if remoteapp_backend == "x11":
+            saved_layouts = self._monitor_layouts(res, session)
+            active_ids = set(display.selected_monitor_ids(
+                current_monitors, saved_layouts, require_single=True))
         monitor_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         monitor_fixed = Gtk.Fixed()
         monitor_fixed.set_size_request(380, 180)
@@ -3679,6 +3703,11 @@ class AvdApp(Gtk.Application):
         monitor_error.add_css_class("error")
         monitor_box.append(monitor_error)
         box.append(monitor_box)
+        if remoteapp_backend is not None:
+            monitor_note = create(Gtk.Label, xalign=0, wrap=True, label=tr(
+                "RemoteApp uses all monitors with Wayland and exactly one monitor with XWayland to avoid scaling and rendering issues."))
+            monitor_note.add_css_class("tile-sub")
+            box.append(monitor_note)
         selected_monitor_index = storage.MULTIMON_VALUES.index("selected")
         validate_controls = [None]
 
@@ -3686,12 +3715,23 @@ class AvdApp(Gtk.Application):
             selected = [
                 monitor for monitor in current_monitors
                 if monitor_buttons[monitor.id].get_active()]
-            return bool(selected) and display.monitors_are_contiguous(selected)
+            return (len(selected) == 1 if remoteapp_backend == "x11"
+                    else bool(selected) and display.monitors_are_contiguous(selected))
 
-        def update_monitor_box(*_):
-            selected = mm_dd.get_selected() == selected_monitor_index
+        def update_monitor_box(button=None, *_):
+            if (remoteapp_backend == "x11" and button in monitor_buttons.values()
+                    and button.get_active()):
+                for other in monitor_buttons.values():
+                    if other is not button:
+                        other.set_active(False)
+            selected = (remoteapp_backend == "x11"
+                        or (remoteapp_backend is None
+                            and mm_dd.get_selected() == selected_monitor_index))
             monitor_box.set_visible(selected)
-            if not current_monitors:
+            if remoteapp_backend == "x11":
+                monitor_error.set_label(tr(
+                    "Select exactly one monitor for RemoteApp with XWayland."))
+            elif not current_monitors:
                 monitor_error.set_label(tr(
                     "No monitors were detected by FreeRDP. Choose another monitor mode."))
             elif any(button.get_active() for button in monitor_buttons.values()):
@@ -3797,7 +3837,9 @@ class AvdApp(Gtk.Application):
                      and all(dd.get_selected() < len(HOTKEY_KEYS) for dd in action_dropdowns.values())
                      and len({dd.get_selected() for dd in action_dropdowns.values()}) == len(action_dropdowns))
             shortcut_error.set_visible(not valid)
-            monitors_valid = (mm_dd.get_selected() != selected_monitor_index
+            monitors_valid = (remoteapp_backend == "wayland"
+                              or (remoteapp_backend is None
+                                  and mm_dd.get_selected() != selected_monitor_index)
                               or monitor_selection_valid())
             save.set_sensitive((hk_dd.get_selected() != hotkey_custom_index or valid)
                                and monitors_valid)
@@ -4010,7 +4052,9 @@ class AvdApp(Gtk.Application):
                                         for action, dd in action_dropdowns.items()}}
             entry = {
                 "scale": storage.SCALE_VALUES[scale_dd.get_selected()],
-                "multimon": storage.MULTIMON_VALUES[mm_dd.get_selected()],
+                "multimon": ("auto" if remoteapp_backend == "wayland" else
+                             "selected" if remoteapp_backend == "x11" else
+                             storage.MULTIMON_VALUES[mm_dd.get_selected()]),
                 "cert": storage.CERT_VALUES[cert_dd.get_selected()],
                 "sec": storage.SEC_VALUES[sec_dd.get_selected()],
                 "hotkeys": hotkeys,

@@ -42,6 +42,20 @@ def test_grouping_preserves_app_parameters_and_target_isolation(tmp_path):
     assert remoteapp_request(rdp(tmp_path, remoteapplicationmode='0'), 'aad') is None
 
 
+def test_shared_connections_keep_monitor_configurations_separate(tmp_path):
+    first = remoteapp_request(rdp(
+        tmp_path, **{'use multimon': '0', 'selectedmonitors': '31'}), 'aad')
+    same = remoteapp_request(rdp(
+        tmp_path, '||Second', **{'use multimon': '0', 'selectedmonitors': '31'}), 'aad')
+    other_monitor = remoteapp_request(rdp(
+        tmp_path, **{'use multimon': '0', 'selectedmonitors': '77'}), 'aad')
+    all_monitors = remoteapp_request(rdp(
+        tmp_path, **{'use multimon': '1'}), 'aad')
+    assert same.key == first.key
+    assert other_monitor.key != first.key
+    assert all_monitors.key not in (first.key, other_monitor.key)
+
+
 def test_request_handles_bom_and_last_property_value(tmp_path):
     path = rdp(tmp_path)
     path.write_text('\ufeff' + path.read_text() + 'remoteapplicationprogram:s:||Last\n')

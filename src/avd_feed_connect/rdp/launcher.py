@@ -47,9 +47,17 @@ def apply_display_backend_env(env, wayland, backend="wayland"):
     env["SDL_VIDEODRIVER"] = backend
 
 
-def build_display_args(path, extra, want_multimon, monitor_ids=None):
+def build_display_args(path, extra, want_multimon, monitor_ids=None, *, remoteapp_backend=None):
     """Resolve GUI display flags and conflicting settings in the feed file."""
     options = shlex.split(extra)
+    if remoteapp_backend is not None:
+        if remoteapp_backend == "x11" and (monitor_ids is None or len(monitor_ids) != 1):
+            raise ValueError("RemoteApp with XWayland requires exactly one monitor.")
+        want_multimon = remoteapp_backend == "wayland"
+        monitor_ids = [] if want_multimon else monitor_ids
+        options = [option for option in options
+                   if option.lstrip("/+-").partition(":")[0]
+                   not in ("multimon", "monitors", "dynamic-resolution", "span")]
     dynamic = False
     for option in options:
         if option in ("/dynamic-resolution", "+dynamic-resolution"):
@@ -73,7 +81,7 @@ def build_display_args(path, extra, want_multimon, monitor_ids=None):
         options = [option for option in options
                    if option.lstrip("/+-").partition(":")[0] != "monitors"]
 
-    set_rdp_multimon(path, want_multimon)
+    set_rdp_multimon(path, want_multimon, monitor_ids)
     args = ([] if dynamic else ["/f"])
     args.append("/multimon" if want_multimon else "-multimon")
     if monitor_ids:
