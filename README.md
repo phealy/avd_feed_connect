@@ -307,6 +307,21 @@ intact so AVD can broker the host. It applies to that one RemoteApp tile only, i
 Closing the launcher now hides it while
 sessions are running or connecting, even without opting into close-to-tray.
 Reopening the launcher shows it again; explicit **Quit** still exits.
+
+**Shared RemoteApp connections.** Apps from the same account, host pool, and
+authentication context reuse one FreeRDP connection. Launching another app
+does not create a replacement session or disconnect the first app.
+The first connection's display and device settings apply to all its apps;
+**Disconnect** on any associated tile disconnects them all. Cancelling a
+pending additional launch does not disconnect apps already running, although
+an app whose launch command has already reached Windows may still appear.
+Separate accounts and host pools remain isolated; full-desktop connections
+are unchanged. Advanced `/app:` overrides are rejected rather than launching
+the wrong app. The existing command pipe accepts launch requests up to 1024
+UTF-8 bytes; oversized requests fail without replacing an active connection.
+Connection reuse has automated protocol and lifecycle coverage but still
+requires live host-pool confirmation.
+
 **Shared folder (off / home / custom).** Redirects a local directory into the
 remote session so it appears under **This PC** as a `\\tsclient\…` drive —
 works for both **Desktop** and **RemoteApp** tiles. **Home folder** shares your

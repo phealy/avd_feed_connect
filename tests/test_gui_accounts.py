@@ -108,6 +108,173 @@ def test_connection_spinner_animates_after_remapping(app, hidden):
         assert animation_frames() > 3
 
 
+@pytest.mark.parametrize('outcome', [
+    'success', 'concurrent', 'reject', 'cancel', 'ended', 'pty_retry', 'popen_retry',
+])
+def test_remoteapps_share_one_native_process_and_cleanup(
+        app, tmp_path, monkeypatch, outcome):
+    from pathlib import Path
+    import threading
+    import time
+    from avd_feed_connect.rdp.remoteapps import RemoteAppConnection
+
+    owner = add_saved(app, 'shared-remoteapp', 'test@example.test')
+    owner.resources = [
+        {'id': name, 'title': name, 'type': 'RemoteApp', 'tenant': 'test'}
+        for name in ('first', 'second')]
+    app._select_account(owner.id)
+    first, second = [app._child_for(res['id'], owner) for res in owner.resources]
+    Path(owner.client.output_dir).mkdir(parents=True, exist_ok=True)
+    for res in owner.resources:
+        (tmp_path / (res['id'] + '.rdp')).write_text(
+            'full address:s:host.example.test\nloadbalanceinfo:s:pool\n'
+            'enablerdsaadauth:i:0\nremoteapplicationmode:i:1\n'
+            f'remoteapplicationprogram:s:||{res["id"]}\n')
+    monkeypatch.setenv('XDG_RUNTIME_DIR', str(tmp_path))
+    monkeypatch.setenv('TEST_LAUNCH_OUTCOME', outcome)
+    fake = tmp_path / 'client'
+    fake.write_text(
+        '#!/usr/bin/python3\n'
+        'import json, os, select, time\n'
+        'badge = os.environ.get("AVD_REMOTEAPP_ICON_BADGE", "")\n'
+        'assert os.path.isfile(badge)\n'
+        'with open(badge, "rb") as image:\n'
+        '    assert image.read(2) == b"BM"\n'
+        'root = os.environ["XDG_RUNTIME_DIR"]\n'
+        'path = root + "/freerdp-rail-v1-" + "a" * 64 + ".fifo"\n'
+        'os.mkfifo(path, 0o600)\n'
+        'reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)\n'
+        'held = os.open(path, os.O_WRONLY | os.O_NONBLOCK)\n'
+        'print("[rail_ipc_start]: RAIL launch FIFO available at " + path, flush=True)\n'
+        'if os.environ["TEST_LAUNCH_OUTCOME"] == "concurrent":\n'
+        '    while not os.path.exists(root + "/start"):\n'
+        '        time.sleep(.005)\n'
+        'print("[server_execute_result]: RDIAG execute sequence=1 result=0", flush=True)\n'
+        'print("Logon Info", flush=True)\n'
+        'while True:\n'
+        '    select.select([reader], [], [], 5)\n'
+        '    try:\n'
+        '        data = os.read(reader, 1024)\n'
+        '    except BlockingIOError:\n'
+        '        continue\n'
+        '    with open(root + "/command.tmp", "w") as output:\n'
+        '        json.dump(json.loads(data), output)\n'
+        '    os.rename(root + "/command.tmp", root + "/received.json")\n'
+        '    result = 5 if os.environ["TEST_LAUNCH_OUTCOME"] == "reject" else 0\n'
+        '    if os.environ["TEST_LAUNCH_OUTCOME"] != "cancel":\n'
+        '        print("[server_execute_result]: RDIAG execute sequence=2 result="'
+        ' + str(result), flush=True)\n')
+    fake.chmod(0o755)
+    app._settings['_default'] = {'multimon': 'off'}
+    monkeypatch.setattr(gui.config, 'SDL', str(fake))
+    monkeypatch.setattr(app, '_ensure_token', lambda session: True)
+    monkeypatch.setattr(owner.client, 'download_rdp',
+                        lambda token, res: str(tmp_path / (res['id'] + '.rdp')))
+    monkeypatch.setattr(app, '_teams_plugin_available', lambda: False)
+    errors = []
+    monkeypatch.setattr(app, '_error', errors.append)
+    spawned = []
+    acknowledged, resume = threading.Event(), threading.Event()
+    real_launch = RemoteAppConnection.launch
+
+    def launch(connection, *args, **kwargs):
+        result = real_launch(connection, *args, **kwargs)
+        if outcome == 'ended':
+            acknowledged.set()
+            assert resume.wait(5)
+        return result
+    monkeypatch.setattr(RemoteAppConnection, 'launch', launch)
+    real_popen = gui.subprocess.Popen
+    real_openpty = gui.pty.openpty
+    failed = []
+
+    def openpty():
+        if outcome == 'pty_retry' and not failed:
+            failed.append(True)
+            raise OSError('Synthetic PTY failure')
+        return real_openpty()
+    monkeypatch.setattr(gui.pty, 'openpty', openpty)
+
+    def popen(*args, **kwargs):
+        if outcome == 'popen_retry' and not failed:
+            failed.append(True)
+            raise OSError('Synthetic process startup failure')
+        process = real_popen(*args, **kwargs)
+        spawned.append(process)
+        return process
+    monkeypatch.setattr(gui.subprocess, 'Popen', popen)
+    workers = []
+
+    def start(child):
+        worker = threading.Thread(
+            target=app._launch, args=(child, child._res, False, owner), daemon=True)
+        workers.append(worker)
+        worker.start()
+        return worker
+
+    def wait(predicate):
+        deadline = time.monotonic() + 5
+        while not predicate() and time.monotonic() < deadline:
+            time.sleep(.005)
+        assert predicate()
+
+    try:
+        if outcome in ('pty_retry', 'popen_retry'):
+            startup = start(first)
+            startup.join(5)
+            assert not startup.is_alive()
+            assert not owner.remoteapps._connections
+        start(first)
+        wait(lambda: getattr(first, '_remoteapp_connection', None) is not None
+             and first._proc is not None
+             and (outcome == 'concurrent' or first._remoteapp_connection._ready))
+        process = first._proc
+        second_worker = start(second)
+        if outcome == 'concurrent':
+            wait(lambda: getattr(second, '_remoteapp_connection', None)
+                 is first._remoteapp_connection)
+            (tmp_path / 'start').touch()
+        wait(lambda: (tmp_path / 'received.json').exists())
+        if outcome == 'cancel':
+            app._cancel_connection(second, second._res, owner, second._attempt)
+        if outcome == 'ended':
+            assert acknowledged.wait(5)
+            process.terminate()
+            process.wait(timeout=5)
+            workers[0].join(5)
+            assert not workers[0].is_alive()
+            resume.set()
+        second_worker.join(5)
+        assert not second_worker.is_alive()
+        drain()
+        assert len(spawned) == 1
+        if outcome == 'ended':
+            assert first._proc is None and second._proc is None
+            assert not errors
+            assert not second.has_css_class('state-connected')
+            return
+        assert process.poll() is None
+        assert first._proc is process
+        assert first._attempt.active()
+        assert second._proc is (
+            process if outcome in ('success', 'concurrent', 'pty_retry', 'popen_retry') else None)
+        assert len(errors) == (1 if outcome in ('reject', 'pty_retry', 'popen_retry') else 0)
+        assert json.loads((tmp_path / 'received.json').read_text())['program'] == '||second'
+        assert getattr(second, '_ptym', None) is None
+    finally:
+        resume.set()
+        owner.remoteapps.close()
+        for process in spawned:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=5)
+        for worker in workers:
+            worker.join(5)
+            assert not worker.is_alive()
+    drain()
+    assert first._proc is None and second._proc is None
+
+
 @pytest.mark.parametrize('running,launching,tray_setting,tray_available,hidden', [
     (True, False, False, False, True),
     (False, True, False, False, True),
@@ -1380,6 +1547,61 @@ def test_native_connection_stages_use_only_fixed_safe_messages(app, remoteapp):
     assert app._connect_detail.get_text() == expected[-1]
 
 
+@pytest.mark.parametrize('transport_owner', [True, False])
+def test_connected_remoteapp_can_reopen_without_replacing_transport_attempt(
+        app, monkeypatch, transport_owner):
+    import threading
+    import time
+    from types import SimpleNamespace
+    from avd_feed_connect.rdp.attempt import ConnectionAttempt
+    owner = add_saved(app, 'reopen', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    res['type'] = 'RemoteApp'
+    child = app._child_for(res['id'], owner)
+    process = SimpleNamespace(poll=lambda: None)
+    child._proc = process
+    child._launching = transport_owner
+    original = ConnectionAttempt()
+    original.is_current = lambda: child._attempt is original
+    child._attempt = original
+    if transport_owner:
+        original.attach(process)
+    entered, release = threading.Event(), threading.Event()
+    requests, active = [], []
+
+    def launch(payload, still_active):
+        requests.append(payload)
+        active.append(still_active())
+        entered.set()
+        release.wait(5)
+
+    connection = SimpleNamespace(process=process, closed=False, launch=launch)
+    child._remoteapp_connection = connection
+    child._remoteapp_request = SimpleNamespace(payload=b'original app request')
+    app._set_tile_state(res['id'], 'state-connected', owner)
+    drain()
+    assert child._pill.get_text() == 'SESSION ACTIVE'
+    monkeypatch.setattr(app, '_launch', lambda *args: pytest.fail('must reuse the connection'))
+    try:
+        app._on_tile_activated(None, child)
+        assert entered.wait(2)
+        app._on_tile_activated(None, child)
+        assert requests == [b'original app request'] and active == [True]
+        assert child._attempt is original and original.active()
+        assert child._proc is process
+        assert not app._connect_overlay.get_visible()
+    finally:
+        release.set()
+        deadline = time.monotonic() + 2
+        while child._relaunching and time.monotonic() < deadline:
+            time.sleep(.005)
+    assert not child._relaunching
+    drain()
+    assert app._sessions[(owner.id, res['id'])] == 'connected'
+    assert child._attempt is original and original.active()
+
+
 def test_native_connection_progress_updates_existing_overlay(app):
     from types import SimpleNamespace
     owner = add_saved(app, 'progress', 'test@example.test')
@@ -1410,6 +1632,24 @@ def test_native_connection_progress_updates_existing_overlay(app):
     drain()
     assert app._connect_detail.get_text() == 'Retrying connection (2/10)…'
     assert not app._connect_overlay.get_visible()
+
+
+def test_remoteapp_reopen_completion_cannot_replace_disconnect_status(app):
+    from types import SimpleNamespace
+    owner = add_saved(app, "ended-reopen", "test@example.test")
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = app._child_for(res["id"], owner)
+    connection = SimpleNamespace(closed=False, process=SimpleNamespace(poll=lambda: None))
+    child._remoteapp_connection = connection
+
+    def launch(*args):
+        connection.closed = True
+        app._set_status("Session ended", owner)
+    connection.launch = launch
+    app._reopen_remoteapp(child, res, owner, connection, SimpleNamespace(payload=b"request"))
+    drain()
+    assert app.status.get_text() == "Session ended"
 
 
 def test_connection_progress_ignores_hidden_and_cancelled_attempts(app):

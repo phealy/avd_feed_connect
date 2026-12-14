@@ -87,6 +87,7 @@ from avd_feed_connect.rdp.security import resolve_security  # noqa: E402
 from avd_feed_connect.rdp.resources import local_resource  # noqa: E402
 from avd_feed_connect.rdp.attempt import ConnectionAttempt  # noqa: E402
 from avd_feed_connect.rdp.token_provider import SessionTokenHelper  # noqa: E402
+from avd_feed_connect.rdp.remoteapps import RemoteAppError, remoteapp_request  # noqa: E402
 from avd_feed_connect.rdp.launcher import (  # noqa: E402
     apply_client_hotkeys, apply_display_backend_env, apply_teams_video_env,
     build_display_args, drive_redirect_args,
@@ -2028,7 +2029,8 @@ class AvdApp(Gtk.Application):
             pill.remove_css_class("pill-connecting")
             tile.remove_css_class("tile-connected")
             if css == "state-connected":
-                bind(pill, 'text', tr("CONNECTED"))
+                bind(pill, 'text', tr("SESSION ACTIVE") if getattr(
+                    ch, "_remoteapp_connection", None) is not None else tr("CONNECTED"))
                 pill.set_visible(True)
                 tile.add_css_class("tile-connected")
             elif css == "state-connecting":
@@ -2088,6 +2090,18 @@ class AvdApp(Gtk.Application):
         if session.removed:
             return
         res = child._res
+        connection = getattr(child, "_remoteapp_connection", None)
+        request = getattr(child, "_remoteapp_request", None)
+        if (connection is not None and request is not None and child._proc
+                and child._proc.poll() is None
+                and self._sessions.get((session.id, res["id"])) == "connected"):
+            if not getattr(child, "_relaunching", False):
+                child._relaunching = True
+                self._set_status(tr("Opening application in the existing session…"), session)
+                threading.Thread(target=self._reopen_remoteapp,
+                                 args=(child, res, session, connection, request),
+                                 daemon=True).start()
+            return
         # Guard synchronously on the main thread: the second click of a
         # double-click arrives before the launch thread has set child._proc, so
         # a flag set here (not the proc handle) is what prevents a second launch.
@@ -2096,6 +2110,7 @@ class AvdApp(Gtk.Application):
             return
         attempt = ConnectionAttempt()
         child._attempt = attempt
+        child._remoteapp_connection = None
         attempt.is_current = lambda: getattr(child, "_attempt", None) is attempt
         child._launching = True
         self._set_tile_state(res["id"], "state-connecting", session, attempt=attempt)
@@ -2103,6 +2118,23 @@ class AvdApp(Gtk.Application):
         self._set_connecting(res["id"], res["title"], True, session, attempt=attempt)
         threading.Thread(target=self._launch, args=(child, res, windowed, session, attempt),
                          daemon=True).start()
+
+    def _reopen_remoteapp(self, child, res, session, connection, request):
+        # Keep the original attempt: it owns the transport reader and token helper.
+        status = ConnectionAttempt()
+        status.is_current = lambda: (not session.removed and not connection.closed
+                                     and child._remoteapp_connection is connection
+                                     and connection.process is not None
+                                     and connection.process.poll() is None)
+        try:
+            connection.launch(request.payload, status.is_current)
+            self._set_status(tr("Opened {resource} in the existing session").format(
+                resource=res["title"]), session, attempt=status)
+        except (OSError, RemoteAppError) as error:
+            self._set_status(tr("Could not reopen {resource}: {error}").format(
+                resource=res["title"], error=error), session, attempt=status)
+        finally:
+            child._relaunching = False
 
     def _cancel_visible_connections(self):
         for account_id, resource_id in tuple(self._connecting):
@@ -2140,6 +2172,8 @@ class AvdApp(Gtk.Application):
             attempt.is_current = lambda: getattr(child, "_attempt", None) is attempt
         if not attempt.active():
             return
+        child._remoteapp_connection = None
+        child._remoteapp_request = None
         self._set_connecting_detail(res["id"], tr("Checking your sign-in…"), session, attempt)
         token_ready = self._ensure_token(session)
         if not attempt.active():
@@ -2258,6 +2292,10 @@ class AvdApp(Gtk.Application):
             or self._eff("remoteapp", res, session) == "desktop"
         if force_desktop and rdp_is_remoteapp(path):
             set_rdp_desktop_mode(path)
+        badge = os.path.join(os.path.dirname(__file__), "avd_feed_connect", "assets",
+                             "remoteapp-badge.bmp")
+        if rdp_is_remoteapp(path) and os.path.isfile(badge):
+            env.setdefault("AVD_REMOTEAPP_ICON_BADGE", badge)
         # Remote scale follows the client's display scale (HiDPI → 200%, standard/
         # ultrawide → 100%); AVD_SCALE overrides. Multi-monitor and any other flag
         # are opt-in via AVD_EXTRA_ARGS (e.g. "/multimon /gfx"), until a settings UI.
@@ -2370,15 +2408,37 @@ class AvdApp(Gtk.Application):
         # webview that shares the launcher's SSO cookies, making the
         # connection-time token silent. A new process group lets us tear down
         # the whole FreeRDP tree cleanly.
+        shared = None
+        request = None
+        try:
+            request = remoteapp_request(path, security.mode, security.options)
+            if request is not None:
+                child._remoteapp_request = request
+                shared, owner = session.remoteapps.claim(request.key)
+                child._remoteapp_connection = shared
+                if not owner:
+                    self._launch_shared_remoteapp(child, res, session, attempt, shared, request)
+                    return
+                argv.append("/app:command-pipe")
+        except (OSError, ValueError, RemoteAppError) as error:
+            if attempt.active():
+                child._launching = False
+                self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
+                self._set_tile_state(res["id"], "state-ended", session, attempt=attempt)
+                self._error(tr("Could not launch FreeRDP: {error}").format(error=error))
+            return
         with session.refresh_lock:
             if session.removed or not attempt.active():
+                if shared is not None:
+                    session.remoteapps.release(request.key, shared)
                 if attempt.is_current():
                     child._launching = False
                 self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
                 return
-            master, slave = pty.openpty()
+            master, slave = None, None
             provider = None
             try:
+                master, slave = pty.openpty()
                 self._set_connecting_detail(
                     res["id"], tr("Starting the connection client…"), session, attempt)
                 env.pop("FREERDP_AAD_TOKEN_FD", None)
@@ -2390,10 +2450,15 @@ class AvdApp(Gtk.Application):
                                         stderr=slave, start_new_session=True,
                                         close_fds=True)
                 attempt.attach(proc)
+                if shared is not None:
+                    shared.attach(proc)
             except Exception as error:
+                if shared is not None:
+                    session.remoteapps.release(request.key, shared)
                 if provider is not None:
                     provider.close()
-                os.close(master)
+                if master is not None:
+                    os.close(master)
                 if not attempt.active():
                     return
                 if attempt.is_current():
@@ -2403,7 +2468,8 @@ class AvdApp(Gtk.Application):
                 self._error(tr("Could not launch FreeRDP: {error}").format(error=error))
                 return
             finally:
-                os.close(slave)
+                if slave is not None:
+                    os.close(slave)
         if provider is not None:
             threading.Thread(
                 target=provider.serve,
@@ -2415,12 +2481,65 @@ class AvdApp(Gtk.Application):
             child._proc = proc
             child._ptym = master
         if not attempt.publish(publish):
+            if shared is not None:
+                session.remoteapps.release(request.key, shared)
             attempt.cancel()
             os.close(master)
             return
         GLib.idle_add(self._tray_refresh)    # Focus/Disconnect now apply
         self._set_status(tr("Launched {resource}").format(resource=res['title']), session, attempt=attempt)
-        self._watch_session(child, res, proc, master, logpath, session, attempt)
+        try:
+            self._watch_session(child, res, proc, master, logpath, session, attempt)
+        finally:
+            if shared is not None:
+                if proc.poll() is None:
+                    ConnectionAttempt._stop(proc)
+                session.remoteapps.release(request.key, shared)
+                self._end_shared_remoteapps(session, shared, child)
+
+    def _launch_shared_remoteapp(self, child, res, session, attempt, connection, request):
+        self._set_connecting_detail(
+            res["id"], tr("Opening application in the existing session…"), session, attempt)
+        try:
+            connection.launch(request.payload, lambda: not session.removed and attempt.active())
+            if not attempt.publish(lambda: setattr(child, "_proc", connection.process)):
+                return
+            child._launching = False
+            decision = getattr(child, "_security_decision", None)
+            if decision is not None:
+                def remember():
+                    if attempt.active():
+                        session.remember_security(res["id"], decision.mode, decision.fingerprint)
+                    return GLib.SOURCE_REMOVE
+                GLib.idle_add(remember)
+            self._set_tile_state(res["id"], "state-connected", session, attempt=attempt)
+            self._set_status(tr("Connected to {resource}").format(resource=res["title"]),
+                             session, attempt=attempt)
+            self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
+        except (OSError, RemoteAppError) as error:
+            if attempt.active():
+                child._launching = False
+                self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)
+                self._set_tile_state(res["id"], "state-ended", session, attempt=attempt)
+                self._error(tr("Could not launch FreeRDP: {error}").format(error=error))
+
+    def _end_shared_remoteapps(self, session, connection, owner):
+        for member in list(session.tiles.values()):
+            if getattr(member, "_remoteapp_connection", None) is not connection:
+                continue
+            attempt = getattr(member, "_attempt", None)
+            active = attempt is None or attempt.active()
+            if member is not owner and attempt is not None:
+                attempt.cancel()
+            member._remoteapp_connection = None
+            member._proc = None
+            member._launching = False
+            if not active:
+                continue
+            self._set_connecting(member._res["id"], member._res["title"], False,
+                                 session, attempt=attempt, allow_cancelled=member is not owner)
+            self._set_tile_state(member._res["id"], "state-ended", session, attempt=attempt,
+                                 allow_cancelled=member is not owner)
 
     _ANSI = _re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 
@@ -2428,7 +2547,8 @@ class AvdApp(Gtk.Application):
         """Read sdl-freerdp's PTY output: flip the tile to 'Connected' on logon,
         service each 'Browse to:' AAD prompt silently, and tidy up on exit."""
         attempt = attempt or getattr(child, "_attempt", None)
-        state = {"connected": False, "attempt": attempt}
+        state = {"connected": False, "attempt": attempt,
+                 "remoteapp_connection": getattr(child, "_remoteapp_connection", None)}
         buf = b""
         try:
             # The local ".rdp files" account never runs a feed download, so its
@@ -2495,6 +2615,15 @@ class AvdApp(Gtk.Application):
 
     def _on_freerdp_line(self, child, res, master, line, state, session):
         """Handle one line of FreeRDP output (called from the reader thread)."""
+        connection = state.get("remoteapp_connection")
+        if connection is not None:
+            pipe = _re.search(r"\[rail_ipc_start\]: RAIL launch FIFO available at (/[^\r\n]+)$", line)
+            if pipe:
+                connection.set_fifo(pipe[1])
+            result = _re.search(
+                r"\[server_execute_result\]: RDIAG execute sequence=(\d+) result=(\d+)$", line)
+            if result:
+                connection.executed(int(result[1]), int(result[2]))
         attempt = state.get("attempt", getattr(child, "_attempt", None))
         if attempt is not None and not attempt.active():
             return
@@ -2510,7 +2639,7 @@ class AvdApp(Gtk.Application):
                     "4": tr("Configuring remote displays…"),
                     "5": tr("Finalizing the remote session…"),
                     "6": (tr("Waiting for the remote application…")
-                          if state.get("remoteapp_connection") is not None else tr("Waiting for the remote desktop…")),
+                          if connection is not None else tr("Waiting for the remote desktop…")),
                 }
                 self._set_connecting_detail(res["id"], details[progress[1]], session, attempt)
             error = _re.search(r"\bERRCONNECT_[A-Z0-9_]+\b", line)
