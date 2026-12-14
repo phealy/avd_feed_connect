@@ -35,10 +35,14 @@ def app(tmp_path, monkeypatch, request):
     monkeypatch.setattr(gui.config, 'CACHE', str(tmp_path / 'token-cache.json'))
     monkeypatch.setattr(gui.storage, 'SETTINGS_FILE', str(tmp_path / 'settings.json'))
     # Keep general UI assertions independent of the host's language.
-    settings = {'_language': 'en'}
+    settings = {'_language': 'en', '_signin_browser': 'webkit'}
     if hasattr(request, "param"):
         settings.update(_teams_redir_vaapi=request.param, _teams_redir_hw_decode=False)
     gui.storage.save_settings(settings)
+    real_browser_manager = gui.EdgeBrowserManager
+    monkeypatch.setattr(
+        gui, 'EdgeBrowserManager',
+        lambda settings_dir: real_browser_manager(settings_dir, discovered={}))
     monkeypatch.setattr(gui.TokenStore, '_keyring_store', lambda *a: False)
     monkeypatch.setattr(gui.TokenStore, '_keyring_load', lambda *a: None)
     monkeypatch.setattr(gui.TokenStore, '_keyring_clear', lambda *a: None)
@@ -169,6 +173,139 @@ def test_display_backend_defaults_to_wayland_and_survives_saving_on_x11(app, mon
          if isinstance(w, Gtk.Button) and w.get_label() == 'Save').emit('clicked')
     assert gui.storage.load_settings()['_default']['display_backend'] == 'x11'
 
+
+def test_signin_browser_selector_controls_webview_user_agent_visibility(app):
+    app._edge_browser.discovered = {}
+    app._settings['_signin_browser'] = 'webkit'
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    dropdowns = [w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)]
+    browser = next(w for w in dropdowns
+                   if 'WebKitGTK 6.0 (embedded window)' in
+                   [w.get_model().get_string(i)
+                    for i in range(w.get_model().get_n_items())])
+    user_agent_label = next(
+        w for w in descendants(dialog)
+        if isinstance(w, Gtk.Label) and w.get_text() == 'Sign in user-agent')
+    user_agent_row = user_agent_label.get_parent()
+    assert user_agent_row.get_visible()
+    browser.set_selected(1)
+    assert not user_agent_row.get_visible()
+    assert gui.storage.load_settings()['_signin_browser'] == 'system'
+    browser.set_selected(0)
+    assert user_agent_row.get_visible()
+    dialog.destroy()
+
+
+def test_unavailable_saved_signin_browser_shows_fallback_message(app):
+    app._edge_browser.discovered = {}
+    app._settings['_signin_browser'] = 'edge-dev'
+    app._open_settings(None)
+    dialog = next(w for w in Gtk.Window.list_toplevels()
+                  if w.get_title() == 'Default connection settings')
+    note = next(
+        w for w in descendants(dialog) if isinstance(w, Gtk.Label)
+        and w.get_text().startswith('Your saved sign-in browser is unavailable.'))
+    assert note.get_visible()
+    browser = next(
+        w for w in descendants(dialog) if isinstance(w, Gtk.DropDown)
+        and w.get_model().get_string(0) == 'WebKitGTK 6.0 (embedded window)')
+    assert browser.get_selected() == 0
+    assert app._settings['_signin_browser'] == 'edge-dev'
+    dialog.destroy()
+
+
+@pytest.mark.parametrize('outcome', ['cancel', 'success', 'replace', 'signout'])
+def test_edge_auth_browser_is_closed_on_cancel_and_success(
+        app, monkeypatch, outcome):
+    owner = add_saved(app, 'edge-auth', 'test@example.test')
+    app._select_account(owner.id)
+    monkeypatch.setattr(gui.config, 'CLOUD', 'usgov')
+
+    class Lease:
+        closed = 0
+        def close(self):
+            self.closed += 1
+        def open(self, _url):
+            pass
+
+    lease = Lease()
+    def launch(_browser, _url, box):
+        box[0] = lease
+    monkeypatch.setattr(app, '_launch_auth_browser', launch)
+    monkeypatch.setattr(app, '_browser_exchange', lambda *_: None)
+    app._browser_signin(owner, 'edge-stable')
+    dialog = app._signin_dlg
+    assert dialog is not None
+    if outcome == 'success':
+        state = app._pending_scheme[0]
+        assert app._deliver_scheme_code(
+            'ms-appx-web://test?code=synthetic&state=' + state)
+        drain()
+    elif outcome == 'replace':
+        app._close_signin_surface()
+    elif outcome == 'signout':
+        app._sign_out()
+    else:
+        dialog.emit('close-request')
+        drain()
+    assert lease.closed == 1
+    assert (app.current is owner) == (outcome != 'signout')
+
+
+@pytest.mark.parametrize('flow', ['feed', 'connection'])
+@pytest.mark.parametrize('browser', ['system', 'edge-stable', 'edge-beta'])
+def test_signin_tab_hint_only_for_actual_system_browser(app, monkeypatch, flow, browser):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'browser-notice', 'test@example.test')
+    app._select_account(owner.id)
+    monkeypatch.setattr(gui.config, 'CLOUD', 'usgov')
+    notices, closed = [], []
+    monkeypatch.setattr(app, '_toast', notices.append)
+    monkeypatch.setattr(app, '_browser_exchange', lambda *_: None)
+    monkeypatch.setattr(app, '_selected_signin_browser', lambda **_: browser)
+    monkeypatch.setattr(app, '_warn_unavailable_browser', lambda: None)
+
+    def launch(actual, url, box):
+        if actual != 'system':
+            box[0] = SimpleNamespace(close=lambda: closed.append(True))
+    monkeypatch.setattr(app, '_launch_auth_browser', launch)
+    if flow == 'feed':
+        app._browser_signin(owner, browser)
+        state = app._pending_scheme[0]
+        # A settings change must not change the browser used by this attempt.
+        app._settings['_signin_browser'] = 'system' if browser != 'system' else 'edge-stable'
+        assert app._deliver_scheme_code(
+            'ms-appx-web://test?code=synthetic&state=' + state)
+    else:
+        monkeypatch.setattr(app, '_scheme_connect', lambda *_: True)
+        app._resolve_aad_browser(-1, 'https://example.test/synthetic', owner.resources[0], owner)
+        app._settings['_signin_browser'] = 'system' if browser != 'system' else 'edge-stable'
+        assert app._deliver_scheme_conn('ms-appx-web://test?code=synthetic')
+    drain()
+    assert notices == [
+        "Signed in. You can close the browser tab that's still loading."
+        if browser == 'system' else "Signed in"]
+    assert closed == ([] if browser == 'system' else [True])
+
+
+def test_unowned_edge_profile_shows_close_or_choose_message(
+        app, monkeypatch):
+    owner = add_saved(app, 'edge-in-use', 'test@example.test')
+    app._select_account(owner.id)
+    monkeypatch.setattr(gui.config, 'CLOUD', 'usgov')
+    def profile_in_use(*_):
+        raise gui.BrowserProfileInUse('edge-stable')
+    monkeypatch.setattr(app, '_launch_auth_browser', profile_in_use)
+    app._browser_signin(owner, 'edge-stable')
+    assert any(
+        isinstance(widget, Gtk.Label)
+        and widget.get_text().startswith(
+            'That dedicated Edge sign-in profile is already open.')
+        for widget in descendants(app._signin_dlg))
+    app._signin_dlg.emit('close-request')
+    drain()
 
 def test_account_popover_contains_only_accounts_and_auth_actions(app):
     a = add_saved(app, 'a', 'a@example.com')
