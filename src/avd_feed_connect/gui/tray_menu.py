@@ -45,6 +45,10 @@ def resource_actions(res, session, *, account_id=None, removed=False, include_se
     else:
         children = [item(_("Connect"), ("connect", rid)),
                     item(_("Connect (windowed)"), ("connect-windowed", rid))]
+    if res.get("type") in ("RemoteApp", "Desktop") and not removed:
+        children.append(item(_("Add app launcher…"), ("add-launcher", rid),
+                             enabled=res["type"] == "Desktop" or bool(
+                                 running and state == "connected")))
     if include_settings and not removed:
         children += [SEPARATOR, item(_("Settings"), ("settings", rid))]
     if account_id is not None:

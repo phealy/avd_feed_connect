@@ -497,7 +497,20 @@ def test_tray_connects_unselected_saved_account_without_switching(app, monkeypat
     assert app.current is a
 
 
-@pytest.mark.parametrize('action', ['focus', 'disconnect', 'settings'])
+def test_desktop_launcher_action_works_for_idle_unselected_account(app, monkeypatch):
+    first = add_saved(app, 'launcher-first', 'one@example.test')
+    second = add_saved(app, 'launcher-second', 'two@example.test')
+    app._select_account(second.id)
+    app._select_account(first.id)
+    created = []
+    monkeypatch.setattr(app, '_add_app_launcher',
+                        lambda resource, owner: created.append((owner.id, resource['id'])))
+    app._on_tray_action(('add-launcher', second.id, 'same'))
+    assert created == [(second.id, 'same')]
+    assert app.current is first
+
+
+@pytest.mark.parametrize('action', ['focus', 'disconnect', 'add-launcher', 'settings'])
 def test_active_tray_actions_keep_owner_and_ignore_stale_accounts(app, monkeypatch, action):
     from types import SimpleNamespace
     a, b = add_saved(app, 'active-a', 'one@example.test'), add_saved(app, 'active-b', 'two@example.test')
@@ -511,10 +524,12 @@ def test_active_tray_actions_keep_owner_and_ignore_stale_accounts(app, monkeypat
     calls = []
     monkeypatch.setattr(gui.x11focus, 'focus_pid', lambda pid: calls.append(('focus', pid)) or True)
     monkeypatch.setattr(gui.os, 'killpg', lambda pid, sig: calls.append(('disconnect', pid)))
+    monkeypatch.setattr(app, '_add_app_launcher',
+                        lambda resource, owner: calls.append(('add-launcher', owner.id, resource['id'])))
     monkeypatch.setattr(app, '_open_settings',
                         lambda resource, owner: calls.append(('settings', owner.id, resource['id'])))
     app._on_tray_action((action, b.id, 'same'))
-    assert calls == ([(action, b.id, 'same')] if action == 'settings'
+    assert calls == ([(action, b.id, 'same')] if action in ('add-launcher', 'settings')
                      else [(action, 123456)])
     app._on_tray_action((action, 'missing-account', 'same'))
     child._proc.poll = lambda: 0
@@ -546,8 +561,9 @@ def test_tile_context_menu_matches_tray_and_keeps_settings_separate(app, monkeyp
     pop = child._context_menu
     buttons = [widget for widget in descendants(pop) if isinstance(widget, Gtk.Button)]
     assert [button.get_label() for button in buttons] == (
-        ['Activate', 'Disconnect', 'Settings'] if running else
-        ['Connect', 'Connect (windowed)', 'Settings'])
+        ['Activate', 'Disconnect', 'Add app launcher…', 'Settings'] if running else
+        ['Connect', 'Connect (windowed)', 'Add app launcher…', 'Settings'])
+    assert buttons[-2].get_sensitive() == running
     buttons[-1].emit('clicked')
     drain()
     assert calls == [('settings', owner.id, 'same')]
@@ -1523,6 +1539,7 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     assert ('/dvc:teams-redir' in text) == teams
     assert ('+geometry' in text) == teams
     assert '-sdl-connection-dialog' in text
+    assert '/wm-class:' + gui.desktop_identity(owner.id, res['id']) in text.split()
     assert [arg for arg in text.split() if arg.startswith('/timeout:')] == (
         ['/timeout:300000'] + ([timeout_override] if timeout_override else []))
 
@@ -1743,6 +1760,109 @@ def test_remoteapp_reopen_completion_cannot_replace_disconnect_status(app):
     app._reopen_remoteapp(child, res, owner, connection, SimpleNamespace(payload=b"request"))
     drain()
     assert app.status.get_text() == "Session ended"
+
+
+@pytest.mark.parametrize("outcome", ["cancel", "confirm", "ended"])
+def test_app_launcher_requires_confirmation_and_explicit_running_window(app, monkeypatch, outcome):
+    import time
+    from types import SimpleNamespace
+    owner = add_saved(app, "launcher", "test@example.test")
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    res["type"] = "RemoteApp"
+    child = app._child_for(res["id"], owner)
+    windows = [
+        {"id": "first-identity", "title": "Another app"},
+        {"id": "chosen-identity", "title": "The intended app"},
+    ]
+    child._remoteapp_connection = SimpleNamespace(
+        closed=False, process=SimpleNamespace(poll=lambda: None),
+        window_identities=SimpleNamespace(windows=lambda: windows))
+    created, notices, errors = [], [], []
+    monkeypatch.setattr(gui, "launcher_icon", lambda path: b"synthetic-icon")
+    monkeypatch.setattr(gui, "install_launcher", lambda *args: created.append(args))
+    monkeypatch.setattr(app, "_toast", notices.append)
+    monkeypatch.setattr(app, "_error", errors.append)
+    app._add_app_launcher(res, owner)
+    drain()
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_title() == "Add app launcher")
+    assert dialog.get_transient_for() is None
+    widgets = list(descendants(dialog.get_child()))
+    assert any(owner.display_name in widget.get_text()
+               for widget in widgets if isinstance(widget, Gtk.Label))
+    picker = next(widget for widget in widgets if isinstance(widget, Gtk.DropDown))
+    picker.set_selected(1)
+    assert created == []
+    if outcome == "ended":
+        child._remoteapp_connection.process.poll = lambda: 0
+    button = next(widget for widget in widgets if isinstance(widget, Gtk.Button)
+                  and widget.get_label() == ("Cancel" if outcome == "cancel" else "OK"))
+    button.emit("clicked")
+    deadline = time.monotonic() + 2
+    while outcome == "confirm" and not notices and time.monotonic() < deadline:
+        drain()
+        time.sleep(.005)
+    drain()
+    if outcome == "confirm":
+        assert len(created) == 1
+        assert created[0][0] == "chosen-identity"
+        assert created[0][2:] == (owner.id, res["id"], b"synthetic-icon")
+    else:
+        assert created == []
+    assert bool(errors) == (outcome == "ended")
+    dialog.destroy()
+
+
+@pytest.mark.parametrize('outcome', ['confirm', 'cancel', 'removed'])
+def test_desktop_launcher_confirmation_needs_no_running_window(app, monkeypatch, outcome):
+    import time
+    owner = add_saved(app, 'desktop-launcher', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    created, notices, errors = [], [], []
+    monkeypatch.setattr(gui, 'launcher_icon', lambda path: b'synthetic-icon')
+    monkeypatch.setattr(gui, 'install_launcher', lambda *args: created.append(args))
+    monkeypatch.setattr(app, '_toast', notices.append)
+    monkeypatch.setattr(app, '_error', errors.append)
+    app._add_app_launcher(res, owner)
+    dialog = next(window for window in Gtk.Window.list_toplevels()
+                  if window.get_title() == 'Add app launcher')
+    widgets = list(descendants(dialog.get_child()))
+    assert not any(isinstance(widget, Gtk.DropDown) for widget in widgets)
+    assert created == []
+    if outcome == 'removed':
+        owner.removed = True
+    next(widget for widget in widgets if isinstance(widget, Gtk.Button)
+         and widget.get_label() == ('Cancel' if outcome == 'cancel' else 'OK')).emit('clicked')
+    deadline = time.monotonic() + 2
+    while outcome == 'confirm' and not notices and time.monotonic() < deadline:
+        drain()
+        time.sleep(.005)
+    drain()
+    assert created == ([(gui.desktop_identity(owner.id, res['id']),
+                         f'{res["title"]} — {gui.tray_menu.workspace_name(res)} ({owner.display_name})',
+                         owner.id, res['id'], b'synthetic-icon')] if outcome == 'confirm' else [])
+    assert bool(errors) == (outcome == 'removed')
+    dialog.destroy()
+
+
+def test_app_launcher_routes_to_exact_account_and_resource(app, monkeypatch):
+    from gi.repository import Gio
+    from avd_feed_connect.gui.launchers import launch_uri
+    first = add_saved(app, "source-one", "one@example.test")
+    second = add_saved(app, "source-two", "two@example.test")
+    app._select_account(first.id)
+    opened, errors = [], []
+    monkeypatch.setattr(app, "do_activate", lambda: None)
+    monkeypatch.setattr(app, "_on_tile_activated", lambda _, child: opened.append(child._account))
+    monkeypatch.setattr(app, "_error", errors.append)
+    uri = launch_uri(second.id, "same")
+    app.do_open([Gio.File.new_for_uri(uri)], 1, "")
+    assert opened == [second] and app.selected_id == second.id
+    second.removed = True
+    app.do_open([Gio.File.new_for_uri(uri)], 1, "")
+    assert opened == [second] and len(errors) == 1
 
 
 def test_connection_progress_ignores_hidden_and_cancelled_attempts(app):

@@ -71,6 +71,27 @@ workspace changes that account's resource preferences. The CLI uses the
 selected saved account; `logout` clears that account's credentials and profile.
 A combined view of all accounts is deferred to a later release.
 
+## RemoteApp and desktop launchers and pinned icons
+
+Right-click a resource tile and choose **Add app launcher…**. For RemoteApps,
+open the app first, select its corresponding running window and confirm **OK**;
+**Cancel** creates nothing. Find the new entry in your desktop's application
+launcher and use **Pin to Taskbar**. Its native window identity matches the
+saved entry on subsequent launches, including after reconnecting.
+
+Desktop launchers need no running-window selection and can be created before
+connecting. Each desktop uses a stable account-and-resource-specific native
+window identity, including all its monitor windows, rather than the main
+launcher identity. Already-open desktop windows require a fresh connection.
+Explicit Advanced `/wm-class` overrides still take precedence over this default.
+
+Entries include the account and workspace and target that exact resource.
+The same Windows app from different accounts or connection sources has separate
+identities. Two aliases exposing the same Windows identity within one shared
+source cannot have independent groups; conflicting launcher mappings are refused.
+Launchers contain resource identifiers, not credentials, and use the normal
+sign-in and shared-connection paths. Removing an account invalidates its launchers.
+
 ## Silent connection sign-in
 
 FreeRDP's `/sec:aad` needs a fresh, proof-of-possession session-host token at

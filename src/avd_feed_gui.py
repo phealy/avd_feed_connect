@@ -101,6 +101,8 @@ from avd_feed_connect.gui.localization import bind, create, strings  # noqa: E40
 from avd_feed_connect.gui.theme import CSS_BASE, PALETTE_DARK, PALETTE_LIGHT  # noqa: E402
 from avd_feed_connect.gui.demo import demo_resources  # noqa: E402
 from avd_feed_connect.gui import storage, tray_menu, x11focus  # noqa: E402
+from avd_feed_connect.gui.launchers import (  # noqa: E402
+    WindowIdentities, desktop_identity, install_launcher, launcher_icon, parse_launch_uri)
 from avd_feed_connect.gui.tray import TrayIcon  # noqa: E402
 
 from avd_feed_connect.accounts import (  # noqa: E402
@@ -225,11 +227,37 @@ class AvdApp(Gtk.Application):
                 uri = f.get_uri()
             except Exception:
                 uri = None
+            try:
+                target = parse_launch_uri(uri) if uri else None
+            except ValueError:
+                self.do_activate()
+                self._error(tr("This app launcher is invalid or no longer available."))
+                delivered = True
+                continue
+            if target:
+                self._activate_app_launcher(*target)
+                delivered = True
+                continue
             if uri and uri.split(":", 1)[0].lower() == "ms-appx-web":
                 delivered = (self._deliver_scheme_code(uri)
                              or self._deliver_scheme_conn(uri) or delivered)
         if not delivered:
             self.do_activate()
+
+    def _activate_app_launcher(self, account_id, resource_id):
+        self.do_activate()
+        session = self.accounts.get(account_id)
+        resource = next((value for value in session.resources if value["id"] == resource_id),
+                        None) if session and not session.removed else None
+        if resource is None:
+            self._error(tr("This app launcher is invalid or no longer available."))
+            return
+        self._select_account(account_id)
+        child = self._child_for(resource_id, session)
+        if child is None:
+            self._error(tr("This app launcher is invalid or no longer available."))
+            return
+        self._on_tile_activated(None, child)
 
     def _scheme_connect(self, session):
         """Whether this session's connection-time AAD should auto-capture via the
@@ -2312,6 +2340,8 @@ class AvdApp(Gtk.Application):
         argv = [config.SDL, path, "-sdl-connection-dialog", f"/gateway:{gw}",
                 "/sec:nla" if nla else "/sec:aad",
                 f"/timeout:{DEFAULT_CONNECTION_TIMEOUT_MS}"]
+        if res.get("type") == "Desktop":
+            argv.append("/wm-class:" + desktop_identity(session.id, res["id"]))
         # Sovereign clouds point FreeRDP's connection-time AAD at their own Entra
         # via /azure; scheme_conn additionally swaps the redirect to ms-appx-web
         # so the prompt auto-captures (commercial default stays empty — the
@@ -2460,6 +2490,13 @@ class AvdApp(Gtk.Application):
                 if not owner:
                     self._launch_shared_remoteapp(child, res, session, attempt, shared, request)
                     return
+                try:
+                    shared.window_identities = WindowIdentities(session.id, request.key)
+                except OSError:
+                    session.remoteapps.release(request.key, shared)
+                    raise
+                env["AVD_REMOTEAPP_ID_NAMESPACE"] = shared.window_identities.namespace
+                env["AVD_REMOTEAPP_WINDOW_SNAPSHOT"] = str(shared.window_identities.path)
                 argv.append("/app:command-pipe")
         except (OSError, ValueError, RemoteAppError) as error:
             if attempt.active():
@@ -3173,6 +3210,14 @@ class AvdApp(Gtk.Application):
                     session.tiles[rid] = ch
             if ch:
                 self._on_tile_activated(self.grid, ch, windowed=kind == "connect-windowed")
+        elif kind == "add-launcher":
+            if session is None or session.removed:
+                return
+            ch = self._child_for(rid, session)
+            if ch and (ch._res.get("type") == "Desktop" or (
+                    ch._res.get("type") == "RemoteApp"
+                    and ch._proc and ch._proc.poll() is None)):
+                self._add_app_launcher(ch._res, session)
         elif kind == "settings":
             if session is None or session.removed:
                 return
@@ -3198,6 +3243,99 @@ class AvdApp(Gtk.Application):
                 self._set_status(tr("Disconnecting {resource}…").format(resource=title), session)
 
     # ---- per-resource settings -------------------------------------------
+    def _add_app_launcher(self, res, session, parent=None):
+        child = self._child_for(res["id"], session)
+        is_desktop = res.get("type") == "Desktop"
+        connection = getattr(child, "_remoteapp_connection", None)
+        store = getattr(connection, "window_identities", None)
+        def active():
+            if session.removed or self.accounts.get(session.id) is not session:
+                return False
+            if is_desktop:
+                return any(value["id"] == res["id"] for value in session.resources)
+            return (connection is not None and not session.removed and not connection.closed
+                    and child._remoteapp_connection is connection
+                    and connection.process is not None and connection.process.poll() is None)
+        try:
+            windows = store.windows() if store and active() else []
+        except (OSError, ValueError):
+            windows = []
+        if not is_desktop and not windows:
+            self._error(tr("Open this RemoteApp first, then select its running window."))
+            return
+        parent = parent or (self.win if self.win and self.win.get_visible() else None)
+        dialog = create(Gtk.Window, title=tr("Add app launcher"),
+                        transient_for=parent, modal=parent is not None)
+        dialog.add_css_class("avd-settings")
+        dialog.set_default_size(520, -1)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        for margin in ("top", "bottom", "start", "end"):
+            getattr(box, f"set_margin_{margin}")(16)
+        source = res.get("workspace") or tray_menu.workspace_name(res)
+        name = f'{res["title"]} — {source} ({session.display_name})'
+        box.append(create(Gtk.Label, label=tr("Create a launcher for {resource}?").format(
+            resource=name), wrap=True, xalign=0))
+        choice = None
+        if is_desktop:
+            box.append(create(Gtk.Label, label=tr(
+                "This desktop's windows will match its launcher after the next connection."),
+                wrap=True, xalign=0))
+        else:
+            box.append(create(Gtk.Label, label=tr(
+                "Select this app's running window. Its Windows identity will match the pinned icon."),
+                wrap=True, xalign=0))
+            choice = Gtk.DropDown.new_from_strings([value["title"] for value in windows])
+            box.append(choice)
+        box.append(create(Gtk.Label, label=tr(
+            "After creating it, find the app in your application launcher and use your desktop's Pin to Taskbar action."),
+            wrap=True, xalign=0))
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        buttons.set_halign(Gtk.Align.END)
+        cancel = create(Gtk.Button, label=tr("Cancel"))
+        ok = create(Gtk.Button, label=tr("OK"))
+        ok.add_css_class("suggested-action")
+        cancel.connect("clicked", lambda *_: dialog.destroy())
+
+        def save(*_):
+            identity = (desktop_identity(session.id, res["id"]) if is_desktop else
+                        windows[choice.get_selected()]["id"])
+            try:
+                valid = active() and (is_desktop or any(
+                    value["id"] == identity for value in store.windows()))
+            except (OSError, ValueError):
+                valid = False
+            if not valid:
+                dialog.destroy()
+                self._error(tr("This app launcher is invalid or no longer available.") if is_desktop
+                            else tr("The selected RemoteApp window is no longer available."))
+                return
+            cancel.set_sensitive(False)
+            ok.set_sensitive(False)
+
+            def finish(error):
+                dialog.destroy()
+                if error:
+                    self._error(tr("Could not create the app launcher. This Windows identity may already be linked to another app from the same source."))
+                else:
+                    self._toast(tr("App launcher created. You can now pin it to the taskbar."))
+                return GLib.SOURCE_REMOVE
+
+            def install():
+                error = False
+                try:
+                    icon = launcher_icon(storage.icon_path(res["id"], session.directory))
+                    install_launcher(identity, name, session.id, res["id"], icon)
+                except (OSError, ValueError, subprocess.SubprocessError, GLib.Error):
+                    error = True
+                GLib.idle_add(finish, error)
+            threading.Thread(target=install, daemon=True).start()
+        ok.connect("clicked", save)
+        buttons.append(cancel)
+        buttons.append(ok)
+        box.append(buttons)
+        dialog.set_child(box)
+        dialog.present()
+
     def _eff(self, key, res, session=None):
         """Resolve a setting: per-resource value → global default → None(=auto)."""
         session = session or self.current

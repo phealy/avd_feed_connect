@@ -114,9 +114,10 @@ def test_active_connections_include_only_live_connected_resources_with_owner():
         'App — Contoso (one.test)', 'Desktop — Other workspace (two.test)']
     assert [(entry['label'], entry['action']) for entry in active[0]['children']] == [
         ('Activate', ('focus', 'a', 'same')),
-        ('Disconnect', ('disconnect', 'a', 'same'))]
+        ('Disconnect', ('disconnect', 'a', 'same')),
+        ('Add app launcher…', ('add-launcher', 'a', 'same'))]
     assert [entry['action'] for entry in active[1]['children']] == [
-        ('focus', 'b', 'same'), ('disconnect', 'b', 'same')]
+        ('focus', 'b', 'same'), ('disconnect', 'b', 'same'), ('add-launcher', 'b', 'same')]
 
 
 def test_active_connections_empty_and_removed_account_launcher_policy():
@@ -146,7 +147,20 @@ def test_resource_actions_match_account_tray_and_add_settings():
         'action': ('settings', 'owner', 'app'), 'children': []}]
     idle = resource_actions(app, {}, account_id='owner', include_settings=True)
     assert [node['label'] for node in idle if node.get('action')] == [
-        'Connect', 'Connect (windowed)', 'Settings']
+        'Connect', 'Connect (windowed)', 'Add app launcher…', 'Settings']
+    assert not idle[2]['enabled']
+
+
+def test_desktop_launchers_are_available_before_connecting_but_not_after_signout():
+    from avd_feed_connect.gui.tray_menu import resource_actions
+    desktop = {**_res('desktop', 'Desktop'), 'type': 'Desktop'}
+    idle = resource_actions(desktop, {}, account_id='owner')
+    assert idle[-1]['action'] == ('add-launcher', 'owner', 'desktop')
+    assert idle[-1]['enabled']
+    removed = resource_actions(desktop, {'running': True, 'state': 'connected'},
+                               account_id='owner', removed=True)
+    assert [entry['action'] for entry in removed] == [
+        ('focus', 'owner', 'desktop'), ('disconnect', 'owner', 'desktop')]
 
 
 def test_tray_submenu_labels_reserve_arrow_space_without_changing_actions():
