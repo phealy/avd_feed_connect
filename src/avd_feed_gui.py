@@ -848,8 +848,9 @@ class AvdApp(Gtk.Application):
         cbox.add_css_class("connect-card")
         self._connect_spinner = Gtk.Spinner(); self._connect_spinner.set_size_request(42, 42)
         self._connect_label = create(Gtk.Label, label=tr("Connecting…")); self._connect_label.add_css_class("connect-label")
-        csub = create(Gtk.Label, label=tr("Securing your session")); csub.add_css_class("connect-sub")
-        cbox.append(self._connect_spinner); cbox.append(self._connect_label); cbox.append(csub)
+        self._connect_detail = create(Gtk.Label, label=tr("Securing your session"))
+        self._connect_detail.add_css_class("connect-sub")
+        cbox.append(self._connect_spinner); cbox.append(self._connect_label); cbox.append(self._connect_detail)
         cbox.set_visible(False)
         cancel_connect = Gtk.Button.new_from_icon_name("window-close-symbolic")
         bind(cancel_connect, 'tooltip_text', tr("Cancel pending connections"))
@@ -859,6 +860,7 @@ class AvdApp(Gtk.Application):
         cbox.prepend(cancel_connect)
         cbox.set_can_target(True)
         self._connect_overlay = cbox
+        cbox.connect("map", self._on_connect_overlay_map)
         overlay.add_overlay(cbox)
 
         # Transient toast (bottom-centre): a self-dismissing notice that floats
@@ -981,6 +983,17 @@ class AvdApp(Gtk.Application):
         initials = (parts[0][:1] + (parts[1][:1] if len(parts) > 1 else user[1:2]))
         bind(self._avatar_lbl, 'text', initials.upper() or "?")
 
+    def _on_connect_overlay_map(self, overlay):
+        # GTK 4.24 pauses the spinner on unmap but does not resume it on remap.
+        previous = self._connect_spinner
+        spinner = Gtk.Spinner()
+        spinner.set_size_request(42, 42)
+        overlay.insert_child_after(spinner, previous)
+        overlay.remove(previous)
+        self._connect_spinner = spinner
+        if previous.get_spinning():
+            spinner.start()
+
     def _set_connecting(self, res_id, title, on, session=None, attempt=None, allow_cancelled=False):
         """Show/hide the centered 'Connecting…' spinner overlay. Safe to call
         from any thread. The overlay stays up while any session is connecting."""
@@ -1001,11 +1014,23 @@ class AvdApp(Gtk.Application):
                 n = len(visible)
                 bind(self._connect_label, 'text',
                     tr("Connecting to {resource}…").format(resource=title) if n == 1 else tr("Connecting… ({count})").format(count=n))
+                if on and key in visible:
+                    bind(self._connect_detail, 'text', tr("Securing your session"))
                 self._connect_spinner.start()
                 self._connect_overlay.set_visible(True)
             else:
                 self._connect_overlay.set_visible(False)
                 self._connect_spinner.stop()
+            return False
+        GLib.idle_add(apply)
+
+    def _set_connecting_detail(self, res_id, text, session, attempt=None):
+        def apply():
+            if session.removed or (attempt is not None and not attempt.active()):
+                return False
+            if (session.id, res_id) not in self._connecting or not self._visible(session):
+                return False
+            bind(self._connect_detail, 'text', text)
             return False
         GLib.idle_add(apply)
 
@@ -2115,6 +2140,7 @@ class AvdApp(Gtk.Application):
             attempt.is_current = lambda: getattr(child, "_attempt", None) is attempt
         if not attempt.active():
             return
+        self._set_connecting_detail(res["id"], tr("Checking your sign-in…"), session, attempt)
         token_ready = self._ensure_token(session)
         if not attempt.active():
             return
@@ -2130,6 +2156,7 @@ class AvdApp(Gtk.Application):
             session.pending_launch = (res["id"], windowed)   # connect automatically afterwards
             GLib.idle_add(lambda: self._interactive_signin(session) if attempt.active() else False)
             return
+        self._set_connecting_detail(res["id"], tr("Preparing connection settings…"), session, attempt)
         try:
             with session.refresh_lock:
                 if session.removed or not attempt.active():
@@ -2206,7 +2233,8 @@ class AvdApp(Gtk.Application):
             # `ps` for this user; it is the user's own short-lived token on their
             # own machine, and never printed to our logs.
             gw = gw + ",bearer:" + session.token
-        argv = [config.SDL, path, f"/gateway:{gw}",
+        # The launcher owns connection progress; keep SDL's interactive prompts.
+        argv = [config.SDL, path, "-sdl-connection-dialog", f"/gateway:{gw}",
                 "/sec:nla" if nla else "/sec:aad",
                 f"/timeout:{DEFAULT_CONNECTION_TIMEOUT_MS}"]
         # Sovereign clouds point FreeRDP's connection-time AAD at their own Entra
@@ -2351,6 +2379,8 @@ class AvdApp(Gtk.Application):
             master, slave = pty.openpty()
             provider = None
             try:
+                self._set_connecting_detail(
+                    res["id"], tr("Starting the connection client…"), session, attempt)
                 env.pop("FREERDP_AAD_TOKEN_FD", None)
                 env.pop("AVD_AAD_AUTH_SOCKET", None)
                 if not nla and not session.local:
@@ -2455,7 +2485,11 @@ class AvdApp(Gtk.Application):
         child._launching = False
         self._set_connecting(res["id"], res["title"], False, session, attempt=attempt)  # ensure overlay clears
         self._set_tile_state(res["id"], "state-ended", session, attempt=attempt)
-        self._set_status(tr("{resource} session ended").format(resource=res['title']), session, attempt=attempt)
+        text = (tr("Could not connect to {resource}: {error}").format(
+                    resource=res['title'], error=state["error"])
+                if not state["connected"] and state.get("error")
+                else tr("{resource} session ended").format(resource=res['title']))
+        self._set_status(text, session, attempt=attempt)
         GLib.timeout_add_seconds(
             6, lambda: (self._set_tile_state(res["id"], None, session, attempt=attempt), False)[1])
 
@@ -2464,6 +2498,36 @@ class AvdApp(Gtk.Application):
         attempt = state.get("attempt", getattr(child, "_attempt", None))
         if attempt is not None and not attempt.active():
             return
+        if not state["connected"]:
+            progress = _re.search(
+                r"\[(?:preConnect|sdl_OnStateChangedEventHandler)\]: "
+                r"RDIAG progress stage=([1-6])$", line)
+            if "[com.freerdp.client.sdl.remoteapp.diag]" in line and progress:
+                details = {
+                    "1": tr("Connecting to the remote host…"),
+                    "2": tr("Authenticating with the remote host…"),
+                    "3": tr("Waiting for Windows to prepare your session…"),
+                    "4": tr("Configuring remote displays…"),
+                    "5": tr("Finalizing the remote session…"),
+                    "6": (tr("Waiting for the remote application…")
+                          if state.get("remoteapp_connection") is not None else tr("Waiting for the remote desktop…")),
+                }
+                self._set_connecting_detail(res["id"], details[progress[1]], session, attempt)
+            error = _re.search(r"\bERRCONNECT_[A-Z0-9_]+\b", line)
+            if error:
+                state["error"] = error[0]
+            if "[com.freerdp.client.SDL]" in line:
+                detail = None
+                retry = _re.search(
+                    r"\[(?:arm-transport|connection)\] retry (\d+)/(\d+), "
+                    r"delaying \d+ ms before next attempt", line)
+                if "[arm-transport] Starting your VM." in line:
+                    detail = tr("Starting your virtual machine…")
+                elif retry:
+                    detail = tr("Retrying connection ({current}/{total})…").format(
+                        current=retry[1], total=retry[2])
+                if detail:
+                    self._set_connecting_detail(res["id"], detail, session, attempt)
         if not state["connected"] and "Logon Info" in line:
             state["connected"] = True
             decision = getattr(child, "_security_decision", None)
@@ -2891,9 +2955,10 @@ class AvdApp(Gtk.Application):
             return False
 
     def _on_close_request(self, win):
-        # Opted in and a tray can bring it back: closing only hides the window
-        # (sessions and the token refresh keep running). Otherwise close quits.
-        if self._settings.get("_close_to_tray") and self._tray and self._tray.available:
+        active = any(
+            child._launching or (child._proc and child._proc.poll() is None)
+            for session in self.accounts.values() for child in session.tiles.values())
+        if active or (self._settings.get("_close_to_tray") and self._tray and self._tray.available):
             win.set_visible(False)
             return True
         return False

@@ -68,6 +68,82 @@ def add_saved(app, tenant, email):
     return owner
 
 
+@pytest.mark.skipif(os.environ.get('GDK_BACKEND') != 'broadway',
+                    reason='requires an isolated Broadway display')
+@pytest.mark.parametrize('hidden', ['overlay', 'window'])
+def test_connection_spinner_animates_after_remapping(app, hidden):
+    owner = add_saved(app, 'spinner', 'test@example.test')
+    app._select_account(owner.id)
+    app.win.present()
+    app._set_connecting('same', 'Test desktop', True, owner)
+
+    def wait(milliseconds):
+        loop = GLib.MainLoop()
+        GLib.timeout_add(milliseconds, lambda: (loop.quit(), False)[1])
+        loop.run()
+
+    def animation_frames():
+        wait(200)
+        assert app._connect_spinner.get_mapped()
+        paintable = Gtk.WidgetPaintable.new(app._connect_spinner)
+        frames = []
+        handler = paintable.connect('invalidate-contents', lambda *_: frames.append(True))
+        try:
+            wait(600)
+        finally:
+            paintable.disconnect(handler)
+        return len(frames)
+
+    assert animation_frames() > 3
+    for _ in range(2):
+        if hidden == 'overlay':
+            app._set_connecting('same', 'Test desktop', False, owner)
+            drain()
+            app._set_connecting('same', 'Test desktop', True, owner)
+        else:
+            app.win.set_visible(False)
+            drain()
+            app.win.present()
+        drain()
+        assert animation_frames() > 3
+
+
+@pytest.mark.parametrize('running,launching,tray_setting,tray_available,hidden', [
+    (True, False, False, False, True),
+    (False, True, False, False, True),
+    (True, False, False, True, True),
+    (False, False, False, True, False),
+    (False, False, True, False, False),
+    (False, False, True, True, True),
+])
+def test_close_preserves_active_sessions_without_changing_idle_policy(
+        app, running, launching, tray_setting, tray_available, hidden):
+    from types import SimpleNamespace
+    current = add_saved(app, 'a', 'a@example.com')
+    background = add_saved(app, 'b', 'b@example.com')
+    app._select_account(current.id)
+    background.tiles['same'] = SimpleNamespace(
+        _launching=launching, _proc=SimpleNamespace(poll=lambda: None if running else 0))
+    app._settings['_close_to_tray'] = tray_setting
+    app._tray = SimpleNamespace(available=tray_available)
+    assert app._on_close_request(app.win) is hidden
+    if hidden:
+        assert not app.win.get_visible()
+        app._show_window()
+        assert app.win.get_visible()
+
+
+def test_explicit_tray_quit_still_exits_with_active_sessions(app, monkeypatch):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'a', 'a@example.com')
+    owner.tiles['same'] = SimpleNamespace(
+        _launching=False, _proc=SimpleNamespace(poll=lambda: None))
+    quits = []
+    monkeypatch.setattr(app, 'quit', lambda: quits.append(True))
+    app._on_tray_action(('quit',))
+    assert quits == [True]
+
+
 def response(tenant, email):
     claims = {'tid': tenant, 'oid': 'user', 'preferred_username': email}
     encoded = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode()
@@ -1186,6 +1262,7 @@ def test_gui_launch_passes_only_one_selected_security_mode(app, tmp_path, monkey
     assert 'wayland=wayland-test' in text
     assert ('/dvc:teams-redir' in text) == teams
     assert ('+geometry' in text) == teams
+    assert '-sdl-connection-dialog' in text
     assert [arg for arg in text.split() if arg.startswith('/timeout:')] == (
         ['/timeout:300000'] + ([timeout_override] if timeout_override else []))
 
@@ -1266,6 +1343,95 @@ def test_gui_launch_acquires_session_token_or_falls_back_without_logging_token(a
     assert ("silent-auth-ok" in text) == bool(token)
     assert bool(browser) == (token is None)
     assert "private-session-token" not in text
+
+
+@pytest.mark.parametrize('remoteapp', [False, True])
+def test_native_connection_stages_use_only_fixed_safe_messages(app, remoteapp):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'stages', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = SimpleNamespace()
+    state = {'connected': False, 'remoteapp_connection': object() if remoteapp else None}
+    app._set_connecting(res['id'], res['title'], True, owner)
+    drain()
+    prefix = ('[INFO][com.freerdp.client.sdl.remoteapp.diag] - '
+              '[sdl_OnStateChangedEventHandler]: RDIAG progress stage=')
+    expected = [
+        'Connecting to the remote host…', 'Authenticating with the remote host…',
+        'Waiting for Windows to prepare your session…', 'Configuring remote displays…',
+        'Finalizing the remote session…',
+        'Waiting for the remote application…' if remoteapp else 'Waiting for the remote desktop…',
+    ]
+    for stage, message in enumerate(expected, 1):
+        app._on_freerdp_line(child, res, -1, prefix + str(stage), state, owner)
+        drain()
+        assert app._connect_detail.get_text() == message
+    for line in (prefix + '7', prefix + '2 private=never-in-ui',
+                 '[other.logger] [sdl_OnStateChangedEventHandler]: RDIAG progress stage=2'):
+        app._on_freerdp_line(child, res, -1, line, state, owner)
+        drain()
+        assert app._connect_detail.get_text() == expected[-1]
+    app._on_freerdp_line(child, res, -1, 'Logon Info', state, owner)
+    drain()
+    app._on_freerdp_line(child, res, -1, prefix + '1', state, owner)
+    drain()
+    assert not app._connect_overlay.get_visible()
+    assert app._connect_detail.get_text() == expected[-1]
+
+
+def test_native_connection_progress_updates_existing_overlay(app):
+    from types import SimpleNamespace
+    owner = add_saved(app, 'progress', 'test@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    child = SimpleNamespace()
+    state = {'connected': False}
+    app._set_connecting(res['id'], res['title'], True, owner)
+    drain()
+    windows = set(Gtk.Window.list_toplevels())
+    prefix = '[INFO][com.freerdp.client.SDL] - '
+    for line, expected in (
+            ('[arm-transport] Starting your VM. It may take up to 5 minutes',
+             'Starting your virtual machine…'),
+            ('[arm-transport] retry 2/10, delaying 15000 ms before next attempt',
+             'Retrying connection (2/10)…'),
+            ('unrelated output with private=not-for-ui', 'Retrying connection (2/10)…')):
+        app._on_freerdp_line(child, res, -1, prefix + line, state, owner)
+        drain()
+        assert app._connect_detail.get_text() == expected
+        assert app._connect_overlay.get_visible()
+        assert set(Gtk.Window.list_toplevels()) == windows
+    app._on_freerdp_line(child, res, -1, 'Logon Info', state, owner)
+    drain()
+    assert not app._connect_overlay.get_visible()
+    app._on_freerdp_line(child, res, -1, prefix + '[connection] retry 1/10, '
+                         'delaying 15000 ms before next attempt', state, owner)
+    drain()
+    assert app._connect_detail.get_text() == 'Retrying connection (2/10)…'
+    assert not app._connect_overlay.get_visible()
+
+
+def test_connection_progress_ignores_hidden_and_cancelled_attempts(app):
+    from avd_feed_connect.rdp.attempt import ConnectionAttempt
+    owner = add_saved(app, 'progress', 'test@example.test')
+    hidden = add_saved(app, 'hidden', 'other@example.test')
+    app._select_account(owner.id)
+    res = owner.resources[0]
+    app._set_connecting(res['id'], res['title'], True, owner)
+    app._set_connecting(res['id'], res['title'], True, hidden)
+    drain()
+    app._set_connecting_detail(res['id'], 'Hidden account status', hidden)
+    attempt = ConnectionAttempt()
+    app._set_connecting_detail(res['id'], 'Cancelled status', owner, attempt)
+    attempt.cancel()
+    drain()
+    assert app._connect_detail.get_text() == 'Securing your session'
+    app._set_connecting(res['id'], res['title'], False, owner)
+    app._set_connecting_detail(res['id'], 'Late status', owner)
+    drain()
+    assert app._connect_detail.get_text() == 'Securing your session'
+    assert not app._connect_overlay.get_visible()
 
 
 def test_failed_connection_preserves_safe_error_without_native_popup(app, tmp_path):

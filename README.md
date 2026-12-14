@@ -304,6 +304,9 @@ intact so AVD can broker the host. It applies to that one RemoteApp tile only, i
 
 (Scripting override: `AVD_REMOTEAPP=desktop`.)
 
+Closing the launcher now hides it while
+sessions are running or connecting, even without opting into close-to-tray.
+Reopening the launcher shows it again; explicit **Quit** still exits.
 **Shared folder (off / home / custom).** Redirects a local directory into the
 remote session so it appears under **This PC** as a `\\tsclient\…` drive —
 works for both **Desktop** and **RemoteApp** tiles. **Home folder** shares your
